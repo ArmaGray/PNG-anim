@@ -210,6 +210,28 @@ def build_vector_shapes(img: Image.Image) -> list:
     return shapes
 
 
+def make_tg_kf(keys: list, dim: int = 1) -> list:
+    """Форматирует ключевые кадры с обязательными касательными i/o и конечным кадром для Telegram TGS."""
+    out = []
+    n = len(keys)
+    for idx, item in enumerate(keys):
+        t = item["t"]
+        s = item["s"]
+        if idx < n - 1:
+            out.append({
+                "i": {"x": [0.667] * dim, "y": [1.0] * dim},
+                "o": {"x": [0.333] * dim, "y": [0.0] * dim},
+                "t": t,
+                "s": s,
+            })
+        else:
+            out.append({
+                "t": t,
+                "s": s,
+            })
+    return out
+
+
 def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed: str, intensity: str, mode: str) -> bytes:
     fps = 60
     total_frames = 120
@@ -217,18 +239,24 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
     intensity_mult = float(INTENSITY_MODES.get(intensity, ("Средне", 1.0))[1])
     eff_key = "custom" if custom_prompt else effect
 
-    pos_keys = []
-    scale_keys = []
-    rot_keys = []
-    op_keys = []
+    raw_pos = []
+    raw_scale = []
+    raw_rot = []
+    raw_op = []
 
-    for f in range(total_frames):
+    step = 2
+    for f in range(0, total_frames + 1, step):
         t = ((f / total_frames) * speed_mult) % 1.0
         tf = get_frame_transform(eff_key, t, intensity_mult, custom_prompt)
-        pos_keys.append({"t": f, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
-        scale_keys.append({"t": f, "s": [round(float(tf["sx"]), 2), round(float(tf["sy"]), 2), 100]})
-        rot_keys.append({"t": f, "s": [round(float(tf["r"]), 2)]})
-        op_keys.append({"t": f, "s": [round(float(tf["o"]), 2)]})
+        raw_pos.append({"t": f, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
+        raw_scale.append({"t": f, "s": [round(float(tf["sx"]), 2), round(float(tf["sy"]), 2), 100]})
+        raw_rot.append({"t": f, "s": [round(float(tf["r"]), 2)]})
+        raw_op.append({"t": f, "s": [round(float(tf["o"]), 2)]})
+
+    pos_keys = make_tg_kf(raw_pos, dim=2)
+    scale_keys = make_tg_kf(raw_scale, dim=3)
+    rot_keys = make_tg_kf(raw_rot, dim=1)
+    op_keys = make_tg_kf(raw_op, dim=1)
 
     assets = []
     layers = []
@@ -292,7 +320,7 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
         })
 
     lottie = {
-        "v": "5.7.4",
+        "v": "5.5.2",
         "fr": fps,
         "ip": 0,
         "op": total_frames,
@@ -359,7 +387,7 @@ async def send_tgs_result(message: types.Message, session: dict):
                 await message.answer_sticker(sticker=sticker_file)
                 sent_as_sticker = True
             except Exception as st_err:
-                logger.warning(f"Не удалось отправить как стикер, отправляю файлом: {st_err}")
+                logger.warning(f"Не удалось отправить как стикер: {st_err}")
 
         doc_file = BufferedInputFile(tgs_data, filename="sticker.tgs")
         if sent_as_sticker:
@@ -367,7 +395,7 @@ async def send_tgs_result(message: types.Message, session: dict):
         else:
             caption = (
                 f"🎬 Файл `.tgs` готов ({size_kb:.1f} КБ).\n"
-                f"ℹ️ Telegram отображает как стикер только векторные `.tgs` до 64 КБ (переключите режим на «Вектор»)."
+                f"ℹ️ Для отправки живым стикером используйте режим «Вектор» (до 64 КБ)."
             )
         await message.answer_document(document=doc_file, caption=caption, parse_mode=ParseMode.MARKDOWN)
     except Exception as e:
