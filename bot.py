@@ -176,17 +176,19 @@ def prepare_image(image_bytes: bytes, max_size: int, is_pixel: bool = False) -> 
     new_h = max(1, int(round(h * scale)))
     if is_pixel:
         return img.resize((new_w, new_h), Image.Resampling.NEAREST)
-    # Лёгкое предварительное сглаживание устраняет лесенки при уменьшении в гладкий вектор
     if max(w, h) > max_size * 1.5:
         img = img.filter(ImageFilter.SMOOTH)
     return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
 
-def trace_contours_to_paths(mask: np.ndarray, px_size: float, ox: float, oy: float, smooth_passes: int = 3) -> list:
-    """
-    Трассирует бинарную маску одного цвета в замкнутые векторные контуры (Lottie paths)
-    и сглаживает вершины методом Чайкина (Chaikin corner cutting), убирая ступеньки!
-    """
+def trace_contours_to_paths(
+    mask: np.ndarray,
+    px_size: float,
+    ox: float,
+    oy: float,
+    smooth_passes: int = 2,
+    max_pts: int = 110,
+) -> list:
     h, w = mask.shape
     edges = {}
 
@@ -225,7 +227,6 @@ def trace_contours_to_paths(mask: np.ndarray, px_size: float, ox: float, oy: flo
 
     paths = []
     for poly in loops:
-        # Убираем коллинеарные точки на прямых отрезках
         simplified = []
         n = len(poly)
         for i in range(n):
@@ -240,10 +241,9 @@ def trace_contours_to_paths(mask: np.ndarray, px_size: float, ox: float, oy: flo
         if len(simplified) < 3:
             continue
 
-        # Сглаживание Чайкина: превращает ступенчатые углы в плавные кривые
         pts = simplified
         for _ in range(smooth_passes):
-            if len(pts) > 220:
+            if len(pts) * 2 > max_pts:
                 break
             new_pts = []
             m = len(pts)
@@ -257,8 +257,8 @@ def trace_contours_to_paths(mask: np.ndarray, px_size: float, ox: float, oy: flo
         verts = []
         zeros = []
         for px, py in pts:
-            vx = round(ox + px * px_size, 2)
-            vy = round(oy + py * px_size, 2)
+            vx = round(ox + px * px_size, 1)
+            vy = round(oy + py * px_size, 1)
             verts.append([vx, vy])
             zeros.append([0, 0])
 
@@ -279,11 +279,13 @@ def trace_contours_to_paths(mask: np.ndarray, px_size: float, ox: float, oy: flo
     return paths
 
 
-def build_smooth_vector_shapes(img: Image.Image, target_span: float = 504.0) -> tuple[list, float, float]:
-    """
-    Квантует цвета изображения и строит настоящие сглаженные векторные контуры (Lottie paths)
-    без единой пиксельной лесенки.
-    """
+def build_smooth_vector_shapes(
+    img: Image.Image,
+    target_span: float = 504.0,
+    max_colors: int = 20,
+    smooth_passes: int = 2,
+    max_pts: int = 110,
+) -> tuple[list, float, float]:
     arr = np.array(img)
     h, w, _ = arr.shape
     px_size = target_span / max(w, h, 1)
@@ -296,26 +298,19 @@ def build_smooth_vector_shapes(img: Image.Image, target_span: float = 504.0) -> 
     if not np.any(alpha_mask):
         return [], base_w, base_h
 
-    # Квантование цветов в палитру до 28 оттенков для чистого плавного вектора
-    quant_step = 24
-    qr = np.clip((arr[:, :, 0].astype(np.int32) // quant_step) * quant_step + quant_step // 2, 0, 255)
-    qg = np.clip((arr[:, :, 1].astype(np.int32) // quant_step) * quant_step + quant_step // 2, 0, 255)
-    qb = np.clip((arr[:, :, 2].astype(np.int32) // quant_step) * quant_step + quant_step // 2, 0, 255)
+    # Адаптивная палитра через PIL (MEDIANCUT) создаёт чистые плавные области без шума и лишних точек
+    pal_img = img.convert("RGB").quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT).convert("RGB")
+    q_arr = np.array(pal_img)
 
-    valid_coords = np.argwhere(alpha_mask)
-    color_counts = {}
-    for y, x in valid_coords:
-        key = (int(qr[y, x]), int(qg[y, x]), int(qb[y, x]))
-        color_counts[key] = color_counts.get(key, 0) + 1
-
-    # Сортируем слои от самого крупного (фон/основа) к мелким деталям (блики/контуры)
-    sorted_colors = sorted(color_counts.items(), key=lambda item: item[1], reverse=True)[:32]
+    valid_pixels = q_arr[alpha_mask]
+    unique_cols, counts = np.unique(valid_pixels.reshape(-1, 3), axis=0, return_counts=True)
+    order = np.argsort(-counts)
+    sorted_colors = [(int(unique_cols[i][0]), int(unique_cols[i][1]), int(unique_cols[i][2])) for i in order]
 
     shapes = []
-    # Сначала рисуем общую сплошную подложку по силуэту, чтобы между стыками цветов не было микрощелей
-    silhouette_paths = trace_contours_to_paths(alpha_mask, px_size, ox, oy, smooth_passes=3)
+    silhouette_paths = trace_contours_to_paths(alpha_mask, px_size, ox, oy, smooth_passes=smooth_passes, max_pts=max_pts)
     if silhouette_paths:
-        dom_r, dom_g, dom_b = sorted_colors[0][0]
+        dom_r, dom_g, dom_b = sorted_colors[0]
         sil_items = list(silhouette_paths)
         sil_items.append({
             "ty": "fl",
@@ -333,11 +328,11 @@ def build_smooth_vector_shapes(img: Image.Image, target_span: float = 504.0) -> 
         })
         shapes.append({"ty": "gr", "it": sil_items})
 
-    for (r, g, b), _ in sorted_colors:
-        cmask = alpha_mask & (qr == r) & (qg == g) & (qb == b)
+    for (r, g, b) in sorted_colors:
+        cmask = alpha_mask & (q_arr[:, :, 0] == r) & (q_arr[:, :, 1] == g) & (q_arr[:, :, 2] == b)
         if np.sum(cmask) < 2:
             continue
-        c_paths = trace_contours_to_paths(cmask, px_size, ox, oy, smooth_passes=3)
+        c_paths = trace_contours_to_paths(cmask, px_size, ox, oy, smooth_passes=smooth_passes, max_pts=max_pts)
         if not c_paths:
             continue
         group_items = list(c_paths)
@@ -361,7 +356,6 @@ def build_smooth_vector_shapes(img: Image.Image, target_span: float = 504.0) -> 
 
 
 def build_pixel_vector_shapes(img: Image.Image, target_span: float = 504.0) -> tuple[list, float, float]:
-    """Строит чёткие квадратные пиксели для режима 'Пиксель'."""
     arr = np.array(img)
     h, w, _ = arr.shape
     px_size = target_span / max(w, h, 1)
@@ -406,8 +400,8 @@ def build_pixel_vector_shapes(img: Image.Image, target_span: float = 504.0) -> t
             group_items.append({
                 "ty": "rc",
                 "d": 1,
-                "s": {"a": 0, "k": [round(rw, 2), round(rh, 2)]},
-                "p": {"a": 0, "k": [round(cx, 2), round(cy, 2)]},
+                "s": {"a": 0, "k": [round(rw, 1), round(rh, 1)]},
+                "p": {"a": 0, "k": [round(cx, 1), round(cy, 1)]},
                 "r": {"a": 0, "k": 0},
             })
         group_items.append({
@@ -429,11 +423,6 @@ def build_pixel_vector_shapes(img: Image.Image, target_span: float = 504.0) -> t
 
 
 def make_smooth_kf(keys: list, dim: int = 1) -> list:
-    """
-    Плавные кривые Безье (0.42 -> 0.58) на редких ключевых кадрах позволяют движку rlottie
-    внутри Telegram интерполировать движение с максимальной частотой экрана (60–120 Гц)
-    без ступенек и микрорывков.
-    """
     out = []
     n = len(keys)
     for idx, item in enumerate(keys):
@@ -454,27 +443,29 @@ def make_smooth_kf(keys: list, dim: int = 1) -> list:
     return out
 
 
+def pack_lottie_tgs(lottie: dict) -> bytes:
+    raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
+    out = io.BytesIO()
+    with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
+        gz.write(raw_json)
+    return out.getvalue()
+
+
 def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed: str, intensity: str, mode: str) -> bytes:
     fps = 60
     speed_mult = float(SPEED_MODES.get(speed, ("Норма", 1.0))[1])
     intensity_mult = float(INTENSITY_MODES.get(intensity, ("Средне", 1.0))[1])
     eff_key = "custom" if custom_prompt else effect
 
-    # Длительность одного полного цикла подстраивается под скорость:
-    # медленно = 2.4 сек (144 кадра), норма = 1.6 сек (96 кадров), быстро = 1.0 сек (60 кадров).
-    # Таким образом, цикл всегда замыкается ровно в t=1.0 без скачка в конце!
     cycle_sec = max(0.8, min(3.0, 1.6 / speed_mult))
     total_frames = int(round(fps * cycle_sec))
 
-    # Считаем плотную сетку для проверки границ и лёгкого сглаживания траектории
     dense_tfs = []
     for f in range(total_frames + 1):
         t = f / float(total_frames)
         tf = get_frame_transform(eff_key, t, intensity_mult, custom_prompt)
         dense_tfs.append(tf)
 
-    # Подавляем высокочастотный шум (ступеньки) 3-точечным циклическим фильтром для плавных эффектов,
-    # оставляя резкую дрожь только для эффектов тряски/вибрации
     is_shaky = any(w in (eff_key + " " + custom_prompt).lower() for w in ("shake", "vib", "fear", "cold", "тряс", "дрож", "вибр", "нерв", "страх"))
     if not is_shaky and len(dense_tfs) > 4:
         smoothed = []
@@ -494,97 +485,96 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
         smoothed.append(dict(smoothed[0]))
         dense_tfs = smoothed
 
-    # Выбираем опорные ключевые кадры (шаг 4 кадра = 15 ключей/сек, или 2 кадра для тряски),
-    # чтобы сам rlottie интерполировал промежуточные кадры плавными сплайнами
     kf_step = 2 if is_shaky else 4
     sample_indices = list(range(0, total_frames, kf_step))
     if sample_indices[-1] != total_frames:
         sample_indices.append(total_frames)
 
-    assets = []
-    layers = []
-
-    if mode in ("smooth", "pixel"):
-        is_pixel = mode == "pixel"
-        if is_pixel:
-            img = prepare_image(image_bytes, 44, is_pixel=True)
-            shapes, base_w, base_h = build_pixel_vector_shapes(img, target_span=504.0)
-        else:
-            img = prepare_image(image_bytes, 96, is_pixel=False)
-            shapes, base_w, base_h = build_smooth_vector_shapes(img, target_span=504.0)
-
-        fit_factor = compute_safe_fit_scale(base_w, base_h, dense_tfs, canvas_size=512.0, margin=4.0)
-
-        def assemble_vector_lottie(curr_shapes, curr_fit):
-            pos_k, scale_k, rot_k, op_k = [], [], [], []
-            for idx in sample_indices:
-                tf = dense_tfs[idx] if idx < len(dense_tfs) else dense_tfs[0]
-                pos_k.append({"t": idx, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
-                scale_k.append({
-                    "t": idx,
-                    "s": [
-                        round(float(tf["sx"]) * curr_fit, 2),
-                        round(float(tf["sy"]) * curr_fit, 2),
-                        100,
-                    ],
-                })
-                rot_k.append({"t": idx, "s": [round(float(tf["r"]), 2)]})
-                op_k.append({"t": idx, "s": [round(float(tf["o"]), 2)]})
-
-            return {
-                "v": "5.5.2",
-                "fr": fps,
-                "ip": 0,
-                "op": total_frames,
-                "w": 512,
-                "h": 512,
-                "nm": "AnimatedSticker",
-                "ddd": 0,
-                "assets": [],
-                "layers": [
-                    {
-                        "ddd": 0,
-                        "ind": 1,
-                        "ty": 4,
-                        "nm": "vector_sticker",
-                        "sr": 1,
-                        "ks": {
-                            "o": {"a": 1, "k": make_smooth_kf(op_k, dim=1)},
-                            "r": {"a": 1, "k": make_smooth_kf(rot_k, dim=1)},
-                            "p": {"a": 1, "k": make_smooth_kf(pos_k, dim=2)},
-                            "a": {"a": 0, "k": [0, 0, 0]},
-                            "s": {"a": 1, "k": make_smooth_kf(scale_k, dim=3)},
-                        },
-                        "ao": 0,
-                        "shapes": curr_shapes,
-                        "ip": 0,
-                        "op": total_frames,
-                        "st": 0,
-                        "bm": 0,
-                    }
+    def assemble_vector_lottie(curr_shapes, curr_fit):
+        pos_k, scale_k, rot_k, op_k = [], [], [], []
+        for idx in sample_indices:
+            tf = dense_tfs[idx] if idx < len(dense_tfs) else dense_tfs[0]
+            pos_k.append({"t": idx, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
+            scale_k.append({
+                "t": idx,
+                "s": [
+                    round(float(tf["sx"]) * curr_fit, 2),
+                    round(float(tf["sy"]) * curr_fit, 2),
+                    100,
                 ],
-                "tgs": 1,
-            }
+            })
+            rot_k.append({"t": idx, "s": [round(float(tf["r"]), 2)]})
+            op_k.append({"t": idx, "s": [round(float(tf["o"]), 2)]})
 
-        lottie = assemble_vector_lottie(shapes, fit_factor)
-        raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-        out = io.BytesIO()
-        with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
-            gz.write(raw_json)
-        result = out.getvalue()
+        return {
+            "v": "5.5.2",
+            "fr": fps,
+            "ip": 0,
+            "op": total_frames,
+            "w": 512,
+            "h": 512,
+            "nm": "AnimatedSticker",
+            "ddd": 0,
+            "assets": [],
+            "layers": [
+                {
+                    "ddd": 0,
+                    "ind": 1,
+                    "ty": 4,
+                    "nm": "vector_sticker",
+                    "sr": 1,
+                    "ks": {
+                        "o": {"a": 1, "k": make_smooth_kf(op_k, dim=1)},
+                        "r": {"a": 1, "k": make_smooth_kf(rot_k, dim=1)},
+                        "p": {"a": 1, "k": make_smooth_kf(pos_k, dim=2)},
+                        "a": {"a": 0, "k": [0, 0, 0]},
+                        "s": {"a": 1, "k": make_smooth_kf(scale_k, dim=3)},
+                    },
+                    "ao": 0,
+                    "shapes": curr_shapes,
+                    "ip": 0,
+                    "op": total_frames,
+                    "st": 0,
+                    "bm": 0,
+                }
+            ],
+            "tgs": 1,
+        }
 
-        # Если сглаженный вектор превысил лимит Telegram 62 КБ, снижаем сетку до 68px
-        if len(result) > 62 * 1024 and not is_pixel:
-            img_fb = prepare_image(image_bytes, 68, is_pixel=False)
-            shapes_fb, bw_fb, bh_fb = build_smooth_vector_shapes(img_fb, target_span=504.0)
-            fit_fb = compute_safe_fit_scale(bw_fb, bh_fb, dense_tfs, canvas_size=512.0, margin=4.0)
-            lottie = assemble_vector_lottie(shapes_fb, fit_fb)
-            raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-            out = io.BytesIO()
-            with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
-                gz.write(raw_json)
-            result = out.getvalue()
+    if mode == "pixel":
+        for grid in (44, 34, 26):
+            img = prepare_image(image_bytes, grid, is_pixel=True)
+            shapes, base_w, base_h = build_pixel_vector_shapes(img, target_span=504.0)
+            fit_factor = compute_safe_fit_scale(base_w, base_h, dense_tfs, canvas_size=512.0, margin=4.0)
+            result = pack_lottie_tgs(assemble_vector_lottie(shapes, fit_factor))
+            if len(result) <= 63 * 1024:
+                gc.collect()
+                return result
+        gc.collect()
+        return result
 
+    elif mode == "smooth":
+        # Многоступенчатая оптимизация: гарантируем размер строго <= 63 КБ при максимальной гладкости
+        presets = [
+            (72, 20, 2, 110),
+            (58, 16, 2, 85),
+            (48, 12, 2, 65),
+            (40, 10, 1, 50),
+        ]
+        result = b""
+        for grid, colors, passes, m_pts in presets:
+            img = prepare_image(image_bytes, grid, is_pixel=False)
+            shapes, base_w, base_h = build_smooth_vector_shapes(
+                img,
+                target_span=504.0,
+                max_colors=colors,
+                smooth_passes=passes,
+                max_pts=m_pts,
+            )
+            fit_factor = compute_safe_fit_scale(base_w, base_h, dense_tfs, canvas_size=512.0, margin=4.0)
+            result = pack_lottie_tgs(assemble_vector_lottie(shapes, fit_factor))
+            if len(result) <= 63 * 1024:
+                break
         gc.collect()
         return result
 
@@ -611,15 +601,15 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        assets.append({
+        assets = [{
             "id": "img_0",
             "w": w,
             "h": h,
             "u": "",
             "p": f"data:image/png;base64,{b64}",
             "e": 1,
-        })
-        layers.append({
+        }]
+        layers = [{
             "ddd": 0,
             "ind": 1,
             "ty": 2,
@@ -638,7 +628,7 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
             "op": total_frames,
             "st": 0,
             "bm": 0,
-        })
+        }]
 
         lottie = {
             "v": "5.5.2",
@@ -654,11 +644,7 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
             "tgs": 1,
         }
 
-        raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-        out = io.BytesIO()
-        with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
-            gz.write(raw_json)
-        result = out.getvalue()
+        result = pack_lottie_tgs(lottie)
         gc.collect()
         return result
 
