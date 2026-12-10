@@ -380,7 +380,7 @@ def load_any_image(raw_bytes: bytes, filename: str = "") -> Image.Image:
     return img.convert("RGBA")
 
 # ==========================================
-# 4. ПОСТРОИТЕЛЬ TGS (СТРОГИЙ ВАЛИДАТОР TELEGRAM: КЛЮЧИ + s/e + ВЕКТОР)
+# 4. ПОСТРОИТЕЛЬ TGS (СТРОГИЙ RLOTTIE-ВАЛИДАТОР TELEGRAM)
 # ==========================================
 def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 72, crisp: bool = False) -> list:
     resample = Image.Resampling.NEAREST if crisp else Image.Resampling.LANCZOS
@@ -429,7 +429,6 @@ def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 72, crisp: boo
             color_rects[key].append((cx, cy, w, h))
             x += run_len
 
-    # Если картинка полностью пустая, добавляем прозрачный 1x1 элемент, чтобы слой не был пустым
     if not color_rects:
         color_rects[(0, 0, 0, 0)] = [(256.0, 256.0, 1.0, 1.0)]
 
@@ -502,24 +501,30 @@ def create_text_image(text: str) -> Image.Image:
         y += 84
     return img
 
-def make_lottie_keyframes(raw_points):
+def make_lottie_keyframes(raw_points, is_1d: bool = False):
     """
-    Формирует ключевые кадры строго по схеме Lottie v5.5.2 (Bodymovin),
-    которую требует валидатор Telegram TGS: каждый интервал содержит t, s, e, i, o!
-    (Без 'e' сервер Telegram возвращает Bad Request: wrong file type!)
+    Формирует ключевые кадры строго по схеме rlottie (Telegram TGS):
+    - Для 1D-свойств (r, o) в 'i'/'o' должны быть СКАЛЯРЫ {"x": 0.42, "y": 1.0}, а не списки!
+    - Для 2D-свойств (p, s при ddd=0) в 'i'/'o' массивы из 2 элементов, а в 's'/'e' — [x, y]!
     """
     n = len(raw_points)
     kfs = []
     for idx in range(n - 1):
         t0, s_val = raw_points[idx]
         _, e_val = raw_points[idx + 1]
-        dim = len(s_val)
+        if is_1d:
+            interp_i = {"x": 0.42, "y": 1.0}
+            interp_o = {"x": 0.58, "y": 0.0}
+        else:
+            dim = len(s_val)
+            interp_i = {"x": [0.42] * dim, "y": [1.0] * dim}
+            interp_o = {"x": [0.58] * dim, "y": [0.0] * dim}
         kfs.append({
             "t": t0,
             "s": s_val,
             "e": e_val,
-            "i": {"x": [0.42] * dim, "y": [1.0] * dim},
-            "o": {"x": [0.58] * dim, "y": [0.0] * dim},
+            "i": interp_i,
+            "o": interp_o,
         })
     last_t, last_val = raw_points[-1]
     kfs.append({"t": last_t, "s": last_val})
@@ -698,25 +703,24 @@ def compute_keyframes(anim_id: str, total_frames: int, amp: float):
         elif anim_id == "flash_blink":
             opa = 100.0 if int(t * 8) % 2 == 0 else 25.0
 
-        pos_pts.append((f, [round(px, 2), round(py, 2), 0]))
-        scale_pts.append((f, [round(sx, 2), round(sy, 2), 100]))
+        pos_pts.append((f, [round(px, 2), round(py, 2)]))
+        scale_pts.append((f, [round(sx, 2), round(sy, 2)]))
         rot_pts.append((f, [round(rot, 2)]))
         opa_pts.append((f, [round(opa, 1)]))
 
     return (
-        make_lottie_keyframes(pos_pts),
-        make_lottie_keyframes(scale_pts),
-        make_lottie_keyframes(rot_pts),
-        make_lottie_keyframes(opa_pts),
+        make_lottie_keyframes(pos_pts, is_1d=False),
+        make_lottie_keyframes(scale_pts, is_1d=False),
+        make_lottie_keyframes(rot_pts, is_1d=True),
+        make_lottie_keyframes(opa_pts, is_1d=True),
     )
 
 def build_tgs_bytes(img: Image.Image, anim_id: str, speed: str, intensity: str, quality: str) -> bytes:
     """
     Генерирует валидный TGS строго по правилам Telegram (strict 60 FPS, <= 180 кадров,
-    <= 64 КБ, s/e/i/o во всех ключевых кадрах).
+    <= 64 КБ, 2D-трансформации без 3D-массивов и скалярный easing для 1D-свойств).
     """
     fps = 60
-    # Telegram ограничивает длительность TGS максимум 3 секундами (180 кадров при 60 FPS)
     dur_map = {"slow": 180, "normal": 120, "fast": 60}
     amp_map = {"weak": 0.55, "medium": 1.0, "strong": 1.5}
     total_frames = dur_map.get(speed, 120)
@@ -758,7 +762,7 @@ def build_tgs_bytes(img: Image.Image, anim_id: str, speed: str, intensity: str, 
                         "o": {"a": 1, "k": opa_kf},
                         "r": {"a": 1, "k": rot_kf},
                         "p": {"a": 1, "k": pos_kf},
-                        "a": {"a": 0, "k": [256, 256, 0]},
+                        "a": {"a": 0, "k": [256, 256]},
                         "s": {"a": 1, "k": scale_kf}
                     },
                     "ao": 0,
@@ -785,7 +789,7 @@ async def send_real_animated_sticker(chat_id: int, user_id: int, tgs_data: bytes
         me = await bot.get_me()
         BOT_USERNAME = me.username
 
-    set_name = f"tmp_anim_{user_id}_by_{BOT_USERNAME}"
+    set_name = f"tgs_{user_id}_by_{BOT_USERNAME}"[:64]
     input_sticker = types.InputSticker(
         sticker=BufferedInputFile(tgs_data, filename="sticker.tgs"),
         format="animated",
