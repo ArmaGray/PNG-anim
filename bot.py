@@ -1,11 +1,8 @@
 import os
-import io
 import re
 import gzip
 import json
-import math
 import time
-import shutil
 import asyncio
 import zipfile
 import logging
@@ -14,10 +11,10 @@ import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Dict
 
 import numpy as np
-from PIL import Image, ImageSequence, ImageFilter
+from PIL import Image, ImageSequence
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import (
     Message,
@@ -43,17 +40,17 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 PORT = int(os.getenv("PORT", "8080"))
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "")
 
-# Лимиты Telegram для TGS стикеров и эмодзи
 TGS_STICKER_SIZE = 512
 TGS_EMOJI_SIZE = 100
 MAX_FPS = 60
 MAX_DURATION_SEC = 3.0
-MAX_FRAMES = int(MAX_FPS * MAX_DURATION_SEC)  # 180 кадров максимум
-MAX_TGS_BYTES = 64 * 1024  # Жесткий лимит Telegram: 64 КБ на .tgs файл
-MAX_BATCH_FILES = 50       # Лимит файлов в одном ZIP-архиве
+MAX_FRAMES = int(MAX_FPS * MAX_DURATION_SEC)
+MAX_TGS_BYTES = 64 * 1024
+MAX_BATCH_FILES = 50
+
 
 # ==============================================================================
-# KEEP-ALIVE ВЕБ-СЕРВЕР (ЧТОБЫ ХОСТИНГ НЕ УСЫПЛЯЛ БОТА)
+# KEEP-ALIVE ВЕБ-СЕРВЕР (ЧТОБЫ RENDER НЕ УСЫПЛЯЛ БОТА)
 # ==============================================================================
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -70,10 +67,10 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 def run_health_server():
     try:
         server = HTTPServer(("0.0.0.0", PORT), HealthCheckHandler)
-        logger.info(f"Health-check сервер запущен на порту {PORT}")
+        logger.info("Health-check сервер запущен на порту %s", PORT)
         server.serve_forever()
     except Exception as e:
-        logger.error(f"Ошибка запуска health-check сервера: {e}")
+        logger.error("Ошибка запуска health-check сервера: %s", e)
 
 
 def keep_alive_pinger():
@@ -85,7 +82,7 @@ def keep_alive_pinger():
             urllib.request.urlopen(RENDER_EXTERNAL_URL, timeout=10)
             logger.debug("Keep-alive ping отправлен успешно")
         except Exception as e:
-            logger.warning(f"Keep-alive ping не удался: {e}")
+            logger.warning("Keep-alive ping не удался: %s", e)
 
 
 def start_keep_alive():
@@ -101,11 +98,11 @@ def start_keep_alive():
 # ==============================================================================
 
 DEFAULT_SETTINGS = {
-    "mode": "sticker",       # "sticker" (512x512) или "emoji" (100x100)
-    "grid": 24,              # Сетка пикселизации: 16, 24, 32, 48
-    "smooth": True,          # Мягкое сглаживание краёв (уменьшает лесенки)
-    "detail": "balanced",    # "low" (сильнее сжатие), "balanced", "high"
-    "outline": False,        # Обводка по умолчанию ОТКЛЮЧЕНА
+    "mode": "sticker",
+    "grid": 24,
+    "smooth": True,
+    "detail": "balanced",
+    "outline": False,
 }
 
 user_settings: Dict[int, dict] = {}
@@ -166,17 +163,8 @@ def quantize_frame_clean(
     max_colors: int = 16,
     smooth: bool = True,
 ) -> np.ndarray:
-    """
-    Приводит кадр к чистой RGBA-матрице без хроматических аберраций:
-    1. Сбрасывает RGB у полностью прозрачных пикселей (alpha < 128),
-       чтобы краевые артефакты билинейной интерполяции не создавали цветную кайму.
-    2. Применяет жесткий порог альфа-канала (Telegram Lottie плохо переваривает
-       полупрозрачные перекрывающиеся шейпы).
-    3. Квантует палитру без дизеринга (dither=NONE), чтобы не было цветного шума.
-    """
     rgba = img.convert("RGBA")
 
-    # Вписываем в квадрат с сохранением пропорций
     w, h = rgba.size
     scale = min(grid_size / w, grid_size / h)
     new_w = max(1, int(round(w * scale)))
@@ -192,8 +180,6 @@ def quantize_frame_clean(
 
     arr = np.array(canvas, dtype=np.uint8)
 
-    # Подавление хроматических аберраций на границах прозрачности:
-    # Обнуляем RGB там, где альфа ниже порога, и делаем альфу бинарной (0 или 255)
     alpha_mask = arr[:, :, 3] >= 128
     arr[~alpha_mask] = [0, 0, 0, 0]
     arr[alpha_mask, 3] = 255
@@ -201,7 +187,6 @@ def quantize_frame_clean(
     if not np.any(alpha_mask):
         return arr
 
-    # Квантование только непрозрачных пикселей без дизеринга (убирает цветную рябь)
     rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
     quantized_rgb = rgb_img.quantize(
         colors=max_colors,
@@ -218,11 +203,6 @@ def quantize_frame_clean(
 
 
 def merge_horizontal_runs(rgba_grid: np.ndarray) -> List[Tuple[int, int, int, Tuple[int, int, int]]]:
-    """
-    Объединяет соседние пиксели одного цвета в горизонтальные прямоугольники (runs).
-    Это резко сокращает количество векторных фигур в JSON и удерживает .tgs < 64 КБ.
-    Возвращает список: (x, y, width, (r, g, b))
-    """
     h, w, _ = rgba_grid.shape
     runs = []
     for y in range(h):
@@ -253,20 +233,10 @@ def build_lottie_dict(
     grid_size: int,
     use_outline: bool = False,
 ) -> dict:
-    """
-    Формирует строго валидный Lottie JSON под требования Telegram TGS:
-    - Версия формата "5.5.2"
-    - Строго 60 или 30 FPS (в Telegram официально разрешены только 30 и 60 FPS!)
-    - Размеры строго 512x512 (стикер) или 100x100 (эмодзи)
-    - Отсутствие запрещенных выражений (expressions), маркеров и 3D-слоев
-    """
     total_frames = len(frames_rgba)
     cell_size = canvas_size / grid_size
-    # Небольшое перекрытие (0.35 px) убирает микрощели между векторными блоками
     overlap = 0.35 if grid_size <= 32 else 0.2
 
-    # Группируем прямоугольники по цветам внутри каждого кадра,
-    # чтобы каждый кадр был одним компактным shape-слоем с вложенными группами по цвету
     layers = []
 
     for frame_idx, grid in enumerate(frames_rgba):
@@ -363,7 +333,6 @@ def build_lottie_dict(
         }
         layers.append(layer)
 
-    # Для статичной картинки (1 кадр) Telegram требует минимум 1 кадр длительности (op >= 1)
     op_frames = max(1, total_frames)
 
     return {
@@ -381,9 +350,6 @@ def build_lottie_dict(
 
 
 def extract_frames_from_image(file_path: str) -> Tuple[List[Image.Image], int]:
-    """
-    Извлекает кадры из GIF, WebP, APNG, PNG, JPEG и вычисляет целевой FPS (строго 30 или 60).
-    """
     frames: List[Image.Image] = []
     durations_ms: List[int] = []
 
@@ -404,16 +370,12 @@ def extract_frames_from_image(file_path: str) -> Tuple[List[Image.Image], int]:
     total_sec = total_ms / 1000.0
     raw_fps = len(frames) / max(0.05, total_sec)
 
-    # Telegram принимает ТОЛЬКО fr = 30 или fr = 60!
     target_fps = 60 if raw_fps > 42 else 30
 
-    # Ограничиваем длительность строго <= 3.0 сек (максимум 90 кадров при 30fps или 180 при 60fps)
     max_allowed_frames = target_fps * 3
     if total_sec > MAX_DURATION_SEC:
-        # Ускоряем/прореживаем кадры, чтобы уложиться в 3 секунды
         step = len(frames) / max_allowed_frames
-        sampled = [frames[int(i * step)] for i in range(max_allowed_frames)]
-        frames = sampled
+        frames = [frames[int(i * step)] for i in range(max_allowed_frames)]
     elif len(frames) > max_allowed_frames:
         step = len(frames) / max_allowed_frames
         frames = [frames[int(i * step)] for i in range(max_allowed_frames)]
@@ -422,10 +384,6 @@ def extract_frames_from_image(file_path: str) -> Tuple[List[Image.Image], int]:
 
 
 def convert_to_tgs_bytes(input_path: str, settings: dict) -> Tuple[bytes, dict]:
-    """
-    Конвертирует входное изображение/анимацию в сжатый .tgs (gzip Lottie JSON)
-    с автоматической адаптацией размера под жесткий лимит Telegram (64 КБ).
-    """
     canvas_size = TGS_STICKER_SIZE if settings["mode"] == "sticker" else TGS_EMOJI_SIZE
     base_grid = settings["grid"]
     smooth = settings["smooth"]
@@ -434,7 +392,6 @@ def convert_to_tgs_bytes(input_path: str, settings: dict) -> Tuple[bytes, dict]:
 
     raw_frames, target_fps = extract_frames_from_image(input_path)
 
-    # Попытки сжатия с понижением детализации, если итоговый .tgs > 64 КБ
     if detail == "high":
         attempts = [
             (base_grid, 24, 1),
@@ -448,7 +405,7 @@ def convert_to_tgs_bytes(input_path: str, settings: dict) -> Tuple[bytes, dict]:
             (16, 10, 1),
             (16, 8, 2),
         ]
-    else:  # balanced
+    else:
         attempts = [
             (base_grid, 16, 1),
             (base_grid, 12, 1),
@@ -501,31 +458,24 @@ def convert_to_tgs_bytes(input_path: str, settings: dict) -> Tuple[bytes, dict]:
 # ==============================================================================
 
 router = Router()
-
-# Очередь обработки, чтобы сервер не падал при одновременной отправке десятков файлов
 conversion_semaphore = asyncio.Semaphore(2)
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message):
-    text = (
-        "Привет! Я конвертирую **GIF, WebP, PNG и JPG** в формат **TGS** "
-        "(анимированные стикеры и эмодзи для Telegram).
-
-"
-        "**Что поддерживается:**
-"
-        "• Одиночные GIF, WebP, PNG, JPG
-"
-        "• Пакетная отправка (несколько файлов сразу)
-"
-        "• **ZIP-архивы** с набором картинок/гифок (верну готовый ZIP с `.tgs`)
-
-"
-        "Отправь файл или настрой параметры ниже:"
-    )
+    lines = [
+        "Привет! Я конвертирую *GIF, WebP, PNG и JPG* в формат *TGS*",
+        "(анимированные стикеры и эмодзи для Telegram).",
+        "",
+        "*Что поддерживается:*",
+        "• Одиночные GIF, WebP, PNG, JPG",
+        "• Пакетная отправка (несколько файлов сразу)",
+        "• *ZIP-архивы* с набором картинок/гифок (верну готовый ZIP с `.tgs`)",
+        "",
+        "Отправь файл или настрой параметры ниже:",
+    ]
     await message.answer(
-        text,
+        chr(10).join(lines),
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=build_settings_keyboard(message.from_user.id),
     )
@@ -539,7 +489,9 @@ async def cmd_settings(message: Message):
     )
 
 
-@router.callback_query(F.data.in_({"toggle_mode", "cycle_grid", "toggle_smooth", "cycle_detail", "toggle_outline"}))
+@router.callback_query(
+    F.data.in_({"toggle_mode", "cycle_grid", "toggle_smooth", "cycle_detail", "toggle_outline"})
+)
 async def handle_settings_callback(callback: CallbackQuery):
     uid = callback.from_user.id
     s = get_settings(uid)
@@ -590,22 +542,16 @@ async def process_single_file(
             with open(out_path, "wb") as f:
                 f.write(tgs_bytes)
 
-            warn = ""
+            caption_lines = [
+                f"✅ `{stem}.tgs`",
+                f"Размер: {meta['size_kb']} КБ | {meta['canvas']}x{meta['canvas']} | {meta['frames']} кадр. ({meta['fps']} FPS)",
+            ]
             if len(tgs_bytes) > MAX_TGS_BYTES:
-                warn = "
-⚠️ Размер превышает 64 КБ — попробуйте уменьшить сетку до 16x16."
+                caption_lines.append("⚠️ Размер превышает 64 КБ — попробуйте уменьшить сетку до 16x16.")
 
-            caption = (
-                f"✅ `{stem}.tgs`
-"
-                f"Размер: {meta['size_kb']} КБ | {meta['canvas']}x{meta['canvas']} | "
-                f"{meta['frames']} кадр. ({meta['fps']} FPS){warn}"
-            )
-
-            # Отправляем как документ (.tgs файл для загрузки в @Stickers)
             await message.answer_document(
                 document=FSInputFile(out_path, filename=f"{stem}.tgs"),
-                caption=caption,
+                caption=chr(10).join(caption_lines),
                 parse_mode=ParseMode.MARKDOWN,
             )
 
@@ -671,7 +617,7 @@ async def process_zip_archive(
                         out_f.write(tgs_bytes)
                     converted_count += 1
                 except Exception as e:
-                    logger.error(f"Ошибка конвертации файла {fpath}: {e}")
+                    logger.error("Ошибка конвертации файла %s: %s", fpath, e)
 
             if converted_count == 0:
                 await status_msg.edit_text("❌ Не удалось сконвертировать ни одного файла из архива.")
@@ -683,18 +629,16 @@ async def process_zip_archive(
                 for fname in sorted(os.listdir(out_dir)):
                     zout.write(os.path.join(out_dir, fname), arcname=fname)
 
-            report = f"✅ Готово! Сконвертировано файлов: **{converted_count}**."
+            report_lines = [f"✅ Готово! Сконвертировано файлов: *{converted_count}*."]
             if oversized_count > 0:
-                report += (
-                    f"
-⚠️ У {oversized_count} файл(ов) размер превысил 64 КБ — "
-                    "для них уменьшите сетку до 16x16."
+                report_lines.append(
+                    f"⚠️ У {oversized_count} файл(ов) размер превысил 64 КБ — для них уменьшите сетку до 16x16."
                 )
 
             await status_msg.delete()
             await message.answer_document(
                 document=FSInputFile(zip_out_path, filename=zip_out_name),
-                caption=report,
+                caption=chr(10).join(report_lines),
                 parse_mode=ParseMode.MARKDOWN,
             )
 
@@ -748,7 +692,7 @@ async def handle_document(message: Message, bot: Bot):
             await process_single_file(bot, message, doc.file_id, fname)
         else:
             await message.answer(
-                "❌ Неподдерживаемый формат. Отправьте **GIF, WebP, PNG, JPG** или **ZIP-архив**.",
+                "❌ Неподдерживаемый формат. Отправьте *GIF, WebP, PNG, JPG* или *ZIP-архив*.",
                 parse_mode=ParseMode.MARKDOWN,
             )
     except Exception as e:
