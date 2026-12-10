@@ -22,7 +22,6 @@ from effects import (
     EMOTION_EFFECTS,
     SPEED_MODES,
     INTENSITY_MODES,
-    parse_custom_prompt,
     get_frame_transform,
 )
 
@@ -34,6 +33,14 @@ PORT = int(os.getenv("PORT", 10000))
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "")
 
 user_sessions = {}
+
+
+def get_effect_label(eff_key: str) -> str:
+    val = ALL_EFFECTS.get(eff_key, eff_key)
+    if isinstance(val, (tuple, list)):
+        return str(val[0])
+    return str(val)
+
 
 def get_session(user_id: int) -> dict:
     if user_id not in user_sessions:
@@ -77,7 +84,8 @@ def build_keyboard(session: dict) -> InlineKeyboardMarkup:
     page_items = items[page * per_page : (page + 1) * per_page]
     for i in range(0, len(page_items), 3):
         row = []
-        for eff_key, eff_label in page_items[i : i + 3]:
+        for eff_key, eff_val in page_items[i : i + 3]:
+            eff_label = eff_val[0] if isinstance(eff_val, (tuple, list)) else str(eff_val)
             prefix = "🟢 " if (current_effect == eff_key and not session.get("custom_prompt")) else ""
             row.append(InlineKeyboardButton(text=f"{prefix}{eff_label}", callback_data=f"eff:{eff_key}"))
         rows.append(row)
@@ -205,24 +213,22 @@ def build_vector_shapes(img: Image.Image) -> list:
 def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed: str, intensity: str, mode: str) -> bytes:
     fps = 60
     total_frames = 120
-    speed_mult = SPEED_MODES.get(speed, ("Норма", 1.0))[1]
-    intensity_mult = INTENSITY_MODES.get(intensity, ("Средне", 1.0))[1]
-    custom_params = parse_custom_prompt(custom_prompt) if custom_prompt else None
+    speed_mult = float(SPEED_MODES.get(speed, ("Норма", 1.0))[1])
+    intensity_mult = float(INTENSITY_MODES.get(intensity, ("Средне", 1.0))[1])
+    eff_key = "custom" if custom_prompt else effect
 
     pos_keys = []
     scale_keys = []
     rot_keys = []
     op_keys = []
-    skew_keys = []
 
     for f in range(total_frames):
-        t = (f / total_frames) * speed_mult
-        tf = get_frame_transform(t, effect, intensity_mult, custom_params)
-        pos_keys.append({"t": f, "s": [round(256.0 + tf["dx"], 2), round(256.0 + tf["dy"], 2), 0]})
-        scale_keys.append({"t": f, "s": [round(tf["sx"], 2), round(tf["sy"], 2), 100]})
-        rot_keys.append({"t": f, "s": [round(tf["rot"], 2)]})
-        op_keys.append({"t": f, "s": [round(tf["opacity"], 2)]})
-        skew_keys.append({"t": f, "s": [round(tf["skew"], 2)]})
+        t = ((f / total_frames) * speed_mult) % 1.0
+        tf = get_frame_transform(eff_key, t, intensity_mult, custom_prompt)
+        pos_keys.append({"t": f, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
+        scale_keys.append({"t": f, "s": [round(float(tf["sx"]), 2), round(float(tf["sy"]), 2), 100]})
+        rot_keys.append({"t": f, "s": [round(float(tf["r"]), 2)]})
+        op_keys.append({"t": f, "s": [round(float(tf["o"]), 2)]})
 
     assets = []
     layers = []
@@ -242,8 +248,6 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
                 "p": {"a": 1, "k": pos_keys},
                 "a": {"a": 0, "k": [0, 0, 0]},
                 "s": {"a": 1, "k": scale_keys},
-                "sk": {"a": 1, "k": skew_keys},
-                "sa": {"a": 0, "k": 0},
             },
             "ao": 0,
             "shapes": shapes,
@@ -279,8 +283,6 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
                 "p": {"a": 1, "k": pos_keys},
                 "a": {"a": 0, "k": [round(w / 2.0, 2), round(h / 2.0, 2), 0]},
                 "s": {"a": 1, "k": scale_keys},
-                "sk": {"a": 1, "k": skew_keys},
-                "sa": {"a": 0, "k": 0},
             },
             "ao": 0,
             "ip": 0,
@@ -313,11 +315,11 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
 
 
 def format_status(session: dict) -> str:
-    eff_name = ALL_EFFECTS.get(session["effect"], session["effect"])
+    eff_name = get_effect_label(session["effect"])
     if session.get("custom_prompt"):
         eff_text = "✍️ Свой текст: _" + str(session["custom_prompt"]) + "_"
     else:
-        eff_text = "🎭 Эффект: *" + str(eff_name) + "*"
+        eff_text = "🎭 Эффект: *" + eff_name + "*"
     sp_name = SPEED_MODES.get(session["speed"], ("Норма", 1.0))[0]
     in_name = INTENSITY_MODES.get(session["intensity"], ("Средне", 1.0))[0]
     mode_name = "HD (Чёткий)" if session["mode"] == "hd" else "Вектор (Пиксели)"
