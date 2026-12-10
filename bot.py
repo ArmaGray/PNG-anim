@@ -136,8 +136,8 @@ def build_vector_shapes(img: Image.Image) -> list:
     h, w, _ = arr.shape
     canvas_size = 512.0
     scale = min((canvas_size * 0.82) / max(w, 1), (canvas_size * 0.82) / max(h, 1))
-    ox = - (w * scale) / 2.0
-    oy = - (h * scale) / 2.0
+    ox = -(w * scale) / 2.0
+    oy = -(h * scale) / 2.0
 
     color_groups = {}
     for y in range(h):
@@ -150,7 +150,13 @@ def build_vector_shapes(img: Image.Image) -> list:
             run_len = 1
             while x + run_len < w:
                 r2, g2, b2, a2 = arr[y, x + run_len]
-                if a2 >= 20 and abs(int(r) - int(r2)) <= 6 and abs(int(g) - int(g2)) <= 6 and abs(int(b) - int(b2)) <= 6 and abs(int(a) - int(a2)) <= 15:
+                if (
+                    a2 >= 20
+                    and abs(int(r) - int(r2)) <= 6
+                    and abs(int(g) - int(g2)) <= 6
+                    and abs(int(b) - int(b2)) <= 6
+                    and abs(int(a) - int(a2)) <= 15
+                ):
                     run_len += 1
                 else:
                     break
@@ -309,24 +315,21 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
 def format_status(session: dict) -> str:
     eff_name = ALL_EFFECTS.get(session["effect"], session["effect"])
     if session.get("custom_prompt"):
-        eff_text = f"✍️ Свой текст: _{session['custom_prompt']}_"
+        eff_text = "✍️ Свой текст: _" + str(session["custom_prompt"]) + "_"
     else:
-        eff_text = f"🎭 Эффект: *{eff_name}*"
+        eff_text = "🎭 Эффект: *" + str(eff_name) + "*"
     sp_name = SPEED_MODES.get(session["speed"], ("Норма", 1.0))[0]
     in_name = INTENSITY_MODES.get(session["intensity"], ("Средне", 1.0))[0]
     mode_name = "HD (Чёткий)" if session["mode"] == "hd" else "Вектор (Пиксели)"
-    return (
-        f"⚙️ *Настройки анимации:*
-"
-        f"{eff_text}
-"
-        f"⏱ Скорость: *{sp_name}* | 💪 Сила: *{in_name}*
-"
-        f"🖼 Режим: *{mode_name}*
-
-"
-        f"Выберите эффект из 74 вариантов или отправьте текстом своё описание движения:"
-    )
+    lines = [
+        "⚙️ *Настройки анимации:*",
+        eff_text,
+        "⏱ Скорость: *" + str(sp_name) + "* | 💪 Сила: *" + str(in_name) + "*",
+        "🖼 Режим: *" + str(mode_name) + "*",
+        "",
+        "Выберите эффект из 74 вариантов или отправьте текстом своё описание движения:",
+    ]
+    return "\n".join(lines)
 
 
 async def send_tgs_result(message: types.Message, session: dict):
@@ -348,8 +351,7 @@ async def send_tgs_result(message: types.Message, session: dict):
         size_kb = len(tgs_data) / 1024.0
         caption = f"🎬 Готово! Размер файла: {size_kb:.1f} КБ"
         if size_kb > 64:
-            caption += "
-⚠️ Файл больше 64 КБ — для @Stickers переключите режим на «Вектор»."
+            caption += "\n⚠️ Файл больше 64 КБ — для @Stickers переключите режим на «Вектор»."
 
         doc = BufferedInputFile(tgs_data, filename="sticker.tgs")
         await message.answer_document(document=doc, caption=caption)
@@ -369,13 +371,13 @@ dp = Dispatcher()
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     get_session(message.from_user.id)
+    intro_lines = [
+        "👋 Отправьте мне любую картинку (фото, файл PNG/WebP или статичный стикер), и я превращу её в анимированный `.tgs` стикер.",
+        "",
+        "Доступны *74 готовых эффекта* и *понимание произвольного текста* (например: _«быстро крутится и прыгает вверх»_).",
+    ]
     await message.answer(
-        "👋 Отправьте мне любую картинку (фото, файл PNG/WebP или статичный стикер), "
-        "и я превращу её в анимированный `.tgs` стикер.
-
-"
-        "Доступны *74 готовых эффекта* и *понимание произвольного текста* "
-        "(например: _«быстро крутится и прыгает вверх»_).",
+        "\n".join(intro_lines),
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -483,16 +485,15 @@ async def handle_callback(callback: types.CallbackQuery):
         return
 
     if data == "ask_prompt":
-        await callback.message.answer(
-            "✍️ Напишите в чат любое описание желаемой анимации.
-"
-            "Примеры:
-"
-            "• _Прыгает высоко и крутится_
-"
-            "• _Дрожит от страха и мигает_
-"
+        prompt_help = [
+            "✍️ Напишите в чат любое описание желаемой анимации.",
+            "Примеры:",
+            "• _Прыгает высоко и крутится_",
+            "• _Дрожит от страха и мигает_",
             "• _Плавно парит влево-вправо_",
+        ]
+        await callback.message.answer(
+            "\n".join(prompt_help),
             parse_mode=ParseMode.MARKDOWN,
         )
         await callback.answer()
