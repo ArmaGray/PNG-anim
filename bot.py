@@ -4,8 +4,6 @@ import re
 import json
 import gzip
 import math
-import zlib
-import struct
 import asyncio
 import logging
 import xml.etree.ElementTree as ET
@@ -189,7 +187,6 @@ def get_elem_style(elem):
     return style
 
 def fallback_svg_to_pil(svg_bytes: bytes, out_size: int = 512) -> Image.Image:
-    """Автономный рендерер SVG (rect, circle, ellipse, polygon, polyline, line, path M/L/H/V/C/Q/Z) без системных библиотек."""
     text = svg_bytes.decode("utf-8", errors="ignore")
     root = ET.fromstring(text)
 
@@ -366,7 +363,6 @@ def fallback_svg_to_pil(svg_bytes: bytes, out_size: int = 512) -> Image.Image:
     return img
 
 def load_any_image(raw_bytes: bytes, filename: str = "") -> Image.Image:
-    """Открывает PNG, JPG, WEBP, GIF, а также SVG (через cairosvg или встроенный парсер)."""
     head = raw_bytes[:512].lstrip()
     is_svg = filename.lower().endswith(".svg") or head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head)
     if is_svg:
@@ -384,24 +380,14 @@ def load_any_image(raw_bytes: bytes, filename: str = "") -> Image.Image:
     return img.convert("RGBA")
 
 # ==========================================
-# 4. НАДЁЖНЫЙ ПОСТРОИТЕЛЬ TGS (БЕЗ ПРОЗРАЧНОСТИ В TELEGRAM!)
+# 4. ПОСТРОИТЕЛЬ TGS (ТОЛЬКО СТИКЕР, СТРОГАЯ СПЕЦИФИКАЦИЯ LOTTIE)
 # ==========================================
-# В Telegram iOS/Desktop формат Lottie vector-only строго поддерживается, а встроенные
-# base64-картинки (assets) в некоторых клиентах рендерятся пустыми/прозрачными!
-# Поэтому для 100% видимости во всех клиентах Telegram используем сжатие одинаковых
-# пикселей в горизонтальные полосы (RLE-векторизация) в высоком разрешении!
-
-def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 96, crisp: bool = False) -> list:
-    """
-    Превращает картинку в компактные векторные прямоугольники Lottie с RLE-объединением
-    соседних пикселей по строкам. Гарантирует 100% непрозрачность и чёткость в Telegram!
-    """
+def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 88, crisp: bool = False) -> list:
     resample = Image.Resampling.NEAREST if crisp else Image.Resampling.LANCZOS
     small = img.resize((grid_size, grid_size), resample=resample)
     pixels = small.load()
     cell = 512.0 / grid_size
 
-    # Группируем прямоугольники по цвету, чтобы в JSON было минимум слоёв и групп
     color_rects = {}
     for y in range(grid_size):
         x = 0
@@ -410,7 +396,6 @@ def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 96, crisp: boo
             if a < 25:
                 x += 1
                 continue
-            # Квантование цвета для гладкого режима, чтобы соседние оттенки объединялись в длинные полосы
             if not crisp:
                 rq = (r // 6) * 6
                 gq = (g // 6) * 6
@@ -433,7 +418,6 @@ def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 96, crisp: boo
                 else:
                     break
 
-            # Небольшое перекрытие (+0.35 px), чтобы на Retina-экранах не было микрощелей между строками
             w = run_len * cell + 0.35
             h = cell + 0.35
             cx = (x + run_len / 2.0) * cell
@@ -507,10 +491,22 @@ def create_text_image(text: str) -> Image.Image:
         y += 84
     return img
 
+def make_lottie_keyframes(raw_points):
+    """Формирует корректный формат ключевых кадров Bodymovin/Lottie с явными тангенсами (i/o)."""
+    n = len(raw_points)
+    kfs = []
+    for idx, (t, val) in enumerate(raw_points):
+        kf = {"t": t, "s": val}
+        if idx < n - 1:
+            dim = len(val)
+            kf["i"] = {"x": [0.42] * dim, "y": [1.0] * dim}
+            kf["o"] = {"x": [0.58] * dim, "y": [0.0] * dim}
+        kfs.append(kf)
+    return kfs
+
 def compute_keyframes(anim_id: str, total_frames: int, amp: float):
-    """Генерирует плавные ключевые кадры (p: позиция, s: масштаб, r: поворот, o: прозрачность) на 60 FPS."""
     steps = 24
-    pos_kf, scale_kf, rot_kf, opa_kf = [], [], [], []
+    pos_pts, scale_pts, rot_pts, opa_pts = [], [], [], []
 
     for i in range(steps + 1):
         t = i / steps
@@ -681,29 +677,33 @@ def compute_keyframes(anim_id: str, total_frames: int, amp: float):
         elif anim_id == "flash_blink":
             opa = 100.0 if int(t * 8) % 2 == 0 else 25.0
 
-        pos_kf.append({"t": f, "s": [round(px, 2), round(py, 2), 0]})
-        scale_kf.append({"t": f, "s": [round(sx, 2), round(sy, 2), 100]})
-        rot_kf.append({"t": f, "s": [round(rot, 2)]})
-        opa_kf.append({"t": f, "s": [round(opa, 1)]})
+        pos_pts.append((f, [round(px, 2), round(py, 2), 0]))
+        scale_pts.append((f, [round(sx, 2), round(sy, 2), 100]))
+        rot_pts.append((f, [round(rot, 2)]))
+        opa_pts.append((f, [round(opa, 1)]))
 
-    return pos_kf, scale_kf, rot_kf, opa_kf
+    return (
+        make_lottie_keyframes(pos_pts),
+        make_lottie_keyframes(scale_pts),
+        make_lottie_keyframes(rot_pts),
+        make_lottie_keyframes(opa_pts),
+    )
 
 def build_tgs_bytes(img: Image.Image, anim_id: str, speed: str, intensity: str, quality: str) -> bytes:
-    """Генерирует валидный TGS (60 FPS, <= 64 КБ) без прозрачных слоёв в Telegram."""
+    """Генерирует валидный TGS (60 FPS, <= 64 КБ, strict Telegram TGS schema)."""
     fps = 60
     dur_map = {"slow": 180, "normal": 120, "fast": 60}
     amp_map = {"weak": 0.55, "medium": 1.0, "strong": 1.5}
     total_frames = dur_map.get(speed, 120)
     amp = amp_map.get(intensity, 1.0)
 
-    # Автоматический подбор сетки RLE, чтобы TGS гарантированно уложился в 64 КБ Telegram
     if quality == "pixel":
         grids = [32, 24]
         crisp = True
     elif quality == "hd":
         grids = [112, 96, 80, 64]
         crisp = False
-    else:  # smooth
+    else:
         grids = [88, 72, 60, 48]
         crisp = False
 
@@ -712,13 +712,14 @@ def build_tgs_bytes(img: Image.Image, anim_id: str, speed: str, intensity: str, 
     for g in grids:
         shapes = vectorize_image_rle_shapes(img, grid_size=g, crisp=crisp)
         lottie = {
-            "v": "5.7.4",
+            "tgs": 1,
+            "v": "5.5.2",
             "fr": fps,
             "ip": 0,
             "op": total_frames,
             "w": 512,
             "h": 512,
-            "nm": "TGS Sticker",
+            "nm": "Sticker",
             "ddd": 0,
             "assets": [],
             "layers": [
@@ -774,7 +775,6 @@ def build_keyboard(uid: int) -> InlineKeyboardMarkup:
 
     rows = []
 
-    # 1. Навигация по 7 группам эмоций
     prev_idx = (cat_idx - 1) % len(CATEGORIES)
     next_idx = (cat_idx + 1) % len(CATEGORIES)
     rows.append([
@@ -783,7 +783,6 @@ def build_keyboard(uid: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="➡️", callback_data=f"cat:{next_idx}"),
     ])
 
-    # 2. 10 анимаций текущей группы (по 2 в ряд)
     for i in range(0, len(anims), 2):
         row = []
         for aid, aname in anims[i:i+2]:
@@ -791,7 +790,6 @@ def build_keyboard(uid: int) -> InlineKeyboardMarkup:
             row.append(InlineKeyboardButton(text=f"{mark}{aname}", callback_data=f"anim:{aid}"))
         rows.append(row)
 
-    # 3. Скорость
     sp = st["speed"]
     rows.append([
         InlineKeyboardButton(text=("🟢 🐢 Медленно" if sp == "slow" else "🐢 Медленно"), callback_data="spd:slow"),
@@ -799,7 +797,6 @@ def build_keyboard(uid: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=("🟢 ⚡ Быстро" if sp == "fast" else "⚡ Быстро"), callback_data="spd:fast"),
     ])
 
-    # 4. Амплитуда
     it = st["intensity"]
     rows.append([
         InlineKeyboardButton(text=("🟢 🔹 Слабо" if it == "weak" else "🔹 Слабо"), callback_data="int:weak"),
@@ -807,7 +804,6 @@ def build_keyboard(uid: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=("🟢 🔺 Сильно" if it == "strong" else "🔺 Сильно"), callback_data="int:strong"),
     ])
 
-    # 5. Режим детализации
     ql = st["quality"]
     rows.append([
         InlineKeyboardButton(text=("✅ ✨ Гладкий" if ql == "smooth" else "✨ Гладкий"), callback_data="qual:smooth"),
@@ -815,7 +811,6 @@ def build_keyboard(uid: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=("✅ 👾 Пиксель" if ql == "pixel" else "👾 Пиксель"), callback_data="qual:pixel"),
     ])
 
-    # 6. Текст и генерация
     rows.append([
         InlineKeyboardButton(text="✍️ Свой текст", callback_data="ask_text"),
         InlineKeyboardButton(text="🚀 Сгенерировать TGS", callback_data="generate"),
@@ -959,7 +954,7 @@ async def handle_callbacks(call: types.CallbackQuery):
         if st["img"] is None:
             await call.answer("Сначала отправь картинку (PNG/SVG) или нажми «Свой текст»!", show_alert=True)
             return
-        await call.answer("⏳ Генерирую TGS...")
+        await call.answer("⏳ Генерирую стикер...")
         try:
             tgs_data = await asyncio.to_thread(
                 build_tgs_bytes,
@@ -969,14 +964,9 @@ async def handle_callbacks(call: types.CallbackQuery):
                 st["intensity"],
                 st["quality"]
             )
-            file_to_send = BufferedInputFile(tgs_data, filename=f"{st['anim']}.tgs")
-            # Отправляем как стикер (живая анимация в чате) и документом (для @Stickers)
-            await call.message.answer_sticker(file_to_send)
-            await call.message.answer_document(
-                BufferedInputFile(tgs_data, filename=f"{st['anim']}.tgs"),
-                caption=f"✅ Готово! Эффект: <b>{ANIM_NAMES.get(st['anim'], st['anim'])}</b> ({len(tgs_data)/1024:.1f} КБ)",
-                parse_mode="HTML"
-            )
+            # Отправляем ТОЛЬКО как анимированный стикер (sendSticker) без дубля документом
+            sticker_file = BufferedInputFile(tgs_data, filename="sticker.tgs")
+            await call.message.answer_sticker(sticker=sticker_file)
         except Exception as e:
             await call.message.answer(f"❌ Ошибка генерации: {e}")
         return
