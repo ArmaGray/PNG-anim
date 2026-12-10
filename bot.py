@@ -1,6 +1,7 @@
 import os
 import io
 import gc
+import math
 import gzip
 import json
 import base64
@@ -50,7 +51,7 @@ def get_session(user_id: int) -> dict:
             "custom_prompt": "",
             "speed": "normal",
             "intensity": "medium",
-            "mode": "vector",
+            "mode": "smooth",
             "page": 0,
             "tab": "std",
         }
@@ -63,7 +64,7 @@ def build_keyboard(session: dict) -> InlineKeyboardMarkup:
     current_effect = session.get("effect", "bounce")
     speed = session.get("speed", "normal")
     intensity = session.get("intensity", "medium")
-    mode = session.get("mode", "vector")
+    mode = session.get("mode", "smooth")
 
     rows = []
 
@@ -111,10 +112,12 @@ def build_keyboard(session: dict) -> InlineKeyboardMarkup:
         int_row.append(InlineKeyboardButton(text=f"{mark}{in_label}", callback_data=f"int:{in_key}"))
     rows.append(int_row)
 
-    vec_label = "✅ Вектор (Стикер)" if mode == "vector" else "Вектор (Стикер)"
-    hd_label = "✅ HD (Большой файл)" if mode == "hd" else "HD (Большой файл)"
+    smooth_label = "✅ ✨ Гладкий" if mode == "smooth" else "✨ Гладкий"
+    pixel_label = "✅ 👾 Пиксель" if mode == "pixel" else "👾 Пиксель"
+    hd_label = "✅ 🖼 HD" if mode == "hd" else "🖼 HD"
     rows.append([
-        InlineKeyboardButton(text=vec_label, callback_data="mode:vector"),
+        InlineKeyboardButton(text=smooth_label, callback_data="mode:smooth"),
+        InlineKeyboardButton(text=pixel_label, callback_data="mode:pixel"),
         InlineKeyboardButton(text=hd_label, callback_data="mode:hd"),
     ])
 
@@ -126,7 +129,48 @@ def build_keyboard(session: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def prepare_image(image_bytes: bytes, max_size: int) -> Image.Image:
+def compute_safe_fit_scale(
+    base_w: float,
+    base_h: float,
+    transforms: list,
+    canvas_size: float = 512.0,
+    margin: float = 6.0,
+) -> float:
+    """
+    Вычисляет максимально возможный коэффициент масштаба, при котором объект
+    занимает холст 512x512 почти до краёв, но ни в одном кадре (с учётом смещения,
+    растяжения и поворота) не выходит за границы 512x512.
+    """
+    half_limit = (canvas_size / 2.0) - margin
+    max_req_ratio = 0.0
+
+    for tf in transforms:
+        dx = abs(float(tf["x"]) - 256.0)
+        dy = abs(float(tf["y"]) - 256.0)
+        sx = abs(float(tf["sx"])) / 100.0
+        sy = abs(float(tf["sy"])) / 100.0
+        rad = math.radians(float(tf["r"]))
+        cos_a = abs(math.cos(rad))
+        sin_a = abs(math.sin(rad))
+
+        eff_w = base_w * sx
+        eff_h = base_h * sy
+        rot_half_w = 0.5 * (eff_w * cos_a + eff_h * sin_a)
+        rot_half_h = 0.5 * (eff_w * sin_a + eff_h * cos_a)
+
+        avail_x = max(24.0, half_limit - dx)
+        avail_y = max(24.0, half_limit - dy)
+
+        ratio_x = rot_half_w / avail_x
+        ratio_y = rot_half_h / avail_y
+        max_req_ratio = max(max_req_ratio, ratio_x, ratio_y)
+
+    if max_req_ratio <= 0.0:
+        return 1.0
+    return 1.0 / max_req_ratio
+
+
+def prepare_image(image_bytes: bytes, max_size: int, is_pixel: bool = False) -> Image.Image:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     bbox = img.getbbox()
     if bbox:
@@ -135,40 +179,61 @@ def prepare_image(image_bytes: bytes, max_size: int) -> Image.Image:
     scale = min(max_size / max(w, 1), max_size / max(h, 1))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
-    resample = Image.Resampling.NEAREST if max_size <= 64 else Image.Resampling.LANCZOS
+    resample = Image.Resampling.NEAREST if is_pixel else Image.Resampling.LANCZOS
     return img.resize((new_w, new_h), resample)
 
 
-def build_vector_shapes(img: Image.Image) -> list:
+def build_vector_shapes(img: Image.Image, target_span: float = 500.0, is_pixel: bool = False) -> tuple[list, float, float]:
+    """
+    Строит векторные фигуры Lottie.
+    В режиме 'smooth' (Гладкий) используется высокая сетка с перекрытием и сглаживанием углов,
+    в режиме 'pixel' (Пиксель) — чёткие квадратные пиксели.
+    Возвращает (shapes, base_w, base_h).
+    """
     arr = np.array(img)
     h, w, _ = arr.shape
-    canvas_size = 512.0
-    scale = min((canvas_size * 0.82) / max(w, 1), (canvas_size * 0.82) / max(h, 1))
-    ox = -(w * scale) / 2.0
-    oy = -(h * scale) / 2.0
+    px_size = target_span / max(w, h, 1)
+    base_w = w * px_size
+    base_h = h * px_size
+    ox = -base_w / 2.0
+    oy = -base_h / 2.0
+
+    tol_rgb = 14 if not is_pixel else 6
+    tol_a = 24 if not is_pixel else 12
+    overlap = px_size * (0.42 if not is_pixel else 0.04)
+    corner_r = round(px_size * 0.45, 2) if not is_pixel else 0
 
     color_groups = {}
     for y in range(h):
         x = 0
         while x < w:
             r, g, b, a = arr[y, x]
-            if a < 20:
+            if a < 24:
                 x += 1
                 continue
             run_len = 1
             while x + run_len < w:
                 r2, g2, b2, a2 = arr[y, x + run_len]
                 if (
-                    a2 >= 20
-                    and abs(int(r) - int(r2)) <= 8
-                    and abs(int(g) - int(g2)) <= 8
-                    and abs(int(b) - int(b2)) <= 8
-                    and abs(int(a) - int(a2)) <= 15
+                    a2 >= 24
+                    and abs(int(r) - int(r2)) <= tol_rgb
+                    and abs(int(g) - int(g2)) <= tol_rgb
+                    and abs(int(b) - int(b2)) <= tol_rgb
+                    and abs(int(a) - int(a2)) <= tol_a
                 ):
                     run_len += 1
                 else:
                     break
-            key = (int(r), int(g), int(b), round(int(a) / 255.0, 2))
+            if not is_pixel:
+                qr = (int(r) // 12) * 12
+                qg = (int(g) // 12) * 12
+                qb = (int(b) // 12) * 12
+                qa = round(int(a) / 255.0, 2)
+            else:
+                qr, qg, qb = int(r), int(g), int(b)
+                qa = round(int(a) / 255.0, 2)
+
+            key = (qr, qg, qb, qa)
             if key not in color_groups:
                 color_groups[key] = []
             color_groups[key].append((x, y, run_len))
@@ -178,16 +243,16 @@ def build_vector_shapes(img: Image.Image) -> list:
     for (r, g, b, alpha), rects in color_groups.items():
         group_items = []
         for rx, ry, rlen in rects:
-            rw = rlen * scale + 0.35
-            rh = scale + 0.35
-            cx = ox + rx * scale + rw / 2.0
-            cy = oy + ry * scale + rh / 2.0
+            rw = rlen * px_size + overlap
+            rh = px_size + overlap
+            cx = ox + (rx + rlen / 2.0) * px_size
+            cy = oy + (ry + 0.5) * px_size
             group_items.append({
                 "ty": "rc",
                 "d": 1,
                 "s": {"a": 0, "k": [round(rw, 2), round(rh, 2)]},
                 "p": {"a": 0, "k": [round(cx, 2), round(cy, 2)]},
-                "r": {"a": 0, "k": 0},
+                "r": {"a": 0, "k": corner_r},
             })
         group_items.append({
             "ty": "fl",
@@ -207,11 +272,14 @@ def build_vector_shapes(img: Image.Image) -> list:
             "ty": "gr",
             "it": group_items,
         })
-    return shapes
+    return shapes, base_w, base_h
 
 
 def make_tg_kf(keys: list, dim: int = 1) -> list:
-    """Форматирует ключевые кадры с обязательными касательными i/o и конечным кадром для Telegram TGS."""
+    """
+    Линейные касательные (x=y) исключают рывки и перелёты между соседними ключевыми кадрами,
+    обеспечивая максимально плавное движение на 60 FPS в Telegram TGS.
+    """
     out = []
     n = len(keys)
     for idx, item in enumerate(keys):
@@ -219,8 +287,8 @@ def make_tg_kf(keys: list, dim: int = 1) -> list:
         s = item["s"]
         if idx < n - 1:
             out.append({
-                "i": {"x": [0.667] * dim, "y": [1.0] * dim},
-                "o": {"x": [0.333] * dim, "y": [0.0] * dim},
+                "i": {"x": [0.5] * dim, "y": [0.5] * dim},
+                "o": {"x": [0.5] * dim, "y": [0.5] * dim},
                 "t": t,
                 "s": s,
             })
@@ -239,54 +307,118 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
     intensity_mult = float(INTENSITY_MODES.get(intensity, ("Средне", 1.0))[1])
     eff_key = "custom" if custom_prompt else effect
 
-    raw_pos = []
-    raw_scale = []
-    raw_rot = []
-    raw_op = []
-
-    step = 2
-    for f in range(0, total_frames + 1, step):
+    # Все 120 кадров без пропуска step=1 для идеальной плавности 60 FPS
+    transforms = []
+    for f in range(total_frames + 1):
         t = ((f / total_frames) * speed_mult) % 1.0
         tf = get_frame_transform(eff_key, t, intensity_mult, custom_prompt)
-        raw_pos.append({"t": f, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
-        raw_scale.append({"t": f, "s": [round(float(tf["sx"]), 2), round(float(tf["sy"]), 2), 100]})
-        raw_rot.append({"t": f, "s": [round(float(tf["r"]), 2)]})
-        raw_op.append({"t": f, "s": [round(float(tf["o"]), 2)]})
+        transforms.append((f, tf))
 
-    pos_keys = make_tg_kf(raw_pos, dim=2)
-    scale_keys = make_tg_kf(raw_scale, dim=3)
-    rot_keys = make_tg_kf(raw_rot, dim=1)
-    op_keys = make_tg_kf(raw_op, dim=1)
+    only_tfs = [tf for _, tf in transforms]
 
     assets = []
     layers = []
 
-    if mode == "vector":
-        img = prepare_image(image_bytes, 44)
-        shapes = build_vector_shapes(img)
-        layers.append({
-            "ddd": 0,
-            "ind": 1,
-            "ty": 4,
-            "nm": "vector_sticker",
-            "sr": 1,
-            "ks": {
-                "o": {"a": 1, "k": op_keys},
-                "r": {"a": 1, "k": rot_keys},
-                "p": {"a": 1, "k": pos_keys},
-                "a": {"a": 0, "k": [0, 0, 0]},
-                "s": {"a": 1, "k": scale_keys},
-            },
-            "ao": 0,
-            "shapes": shapes,
-            "ip": 0,
-            "op": total_frames,
-            "st": 0,
-            "bm": 0,
-        })
+    if mode in ("smooth", "pixel"):
+        is_pixel = mode == "pixel"
+        grid_size = 44 if is_pixel else 76
+        img = prepare_image(image_bytes, grid_size, is_pixel=is_pixel)
+        shapes, base_w, base_h = build_vector_shapes(img, target_span=500.0, is_pixel=is_pixel)
+
+        # Автоподгонка размера под 512x512 с учётом максимальной амплитуды эффекта
+        fit_factor = compute_safe_fit_scale(base_w, base_h, only_tfs, canvas_size=512.0, margin=4.0)
+
+        # Если файл превышает 62 КБ в гладком режиме, аккуратно снижаем сетку один раз
+        def assemble_vector_lottie(curr_shapes, curr_fit):
+            pos_k, scale_k, rot_k, op_k = [], [], [], []
+            for f, tf in transforms:
+                pos_k.append({"t": f, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
+                scale_k.append({
+                    "t": f,
+                    "s": [
+                        round(float(tf["sx"]) * curr_fit, 2),
+                        round(float(tf["sy"]) * curr_fit, 2),
+                        100,
+                    ],
+                })
+                rot_k.append({"t": f, "s": [round(float(tf["r"]), 2)]})
+                op_k.append({"t": f, "s": [round(float(tf["o"]), 2)]})
+
+            return {
+                "v": "5.5.2",
+                "fr": fps,
+                "ip": 0,
+                "op": total_frames,
+                "w": 512,
+                "h": 512,
+                "nm": "AnimatedSticker",
+                "ddd": 0,
+                "assets": [],
+                "layers": [
+                    {
+                        "ddd": 0,
+                        "ind": 1,
+                        "ty": 4,
+                        "nm": "vector_sticker",
+                        "sr": 1,
+                        "ks": {
+                            "o": {"a": 1, "k": make_tg_kf(op_k, dim=1)},
+                            "r": {"a": 1, "k": make_tg_kf(rot_k, dim=1)},
+                            "p": {"a": 1, "k": make_tg_kf(pos_k, dim=2)},
+                            "a": {"a": 0, "k": [0, 0, 0]},
+                            "s": {"a": 1, "k": make_tg_kf(scale_k, dim=3)},
+                        },
+                        "ao": 0,
+                        "shapes": curr_shapes,
+                        "ip": 0,
+                        "op": total_frames,
+                        "st": 0,
+                        "bm": 0,
+                    }
+                ],
+                "tgs": 1,
+            }
+
+        lottie = assemble_vector_lottie(shapes, fit_factor)
+        raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
+        out = io.BytesIO()
+        with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
+            gz.write(raw_json)
+        result = out.getvalue()
+
+        if len(result) > 62 * 1024 and not is_pixel:
+            img_fallback = prepare_image(image_bytes, 58, is_pixel=False)
+            shapes_fb, bw_fb, bh_fb = build_vector_shapes(img_fallback, target_span=500.0, is_pixel=False)
+            fit_fb = compute_safe_fit_scale(bw_fb, bh_fb, only_tfs, canvas_size=512.0, margin=4.0)
+            lottie = assemble_vector_lottie(shapes_fb, fit_fb)
+            raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
+            out = io.BytesIO()
+            with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
+                gz.write(raw_json)
+            result = out.getvalue()
+
+        gc.collect()
+        return result
+
     else:
-        img = prepare_image(image_bytes, 360)
+        img = prepare_image(image_bytes, 460, is_pixel=False)
         w, h = img.size
+        fit_factor = compute_safe_fit_scale(float(w), float(h), only_tfs, canvas_size=512.0, margin=4.0)
+
+        pos_k, scale_k, rot_k, op_k = [], [], [], []
+        for f, tf in transforms:
+            pos_k.append({"t": f, "s": [round(float(tf["x"]), 2), round(float(tf["y"]), 2), 0]})
+            scale_k.append({
+                "t": f,
+                "s": [
+                    round(float(tf["sx"]) * fit_factor, 2),
+                    round(float(tf["sy"]) * fit_factor, 2),
+                    100,
+                ],
+            })
+            rot_k.append({"t": f, "s": [round(float(tf["r"]), 2)]})
+            op_k.append({"t": f, "s": [round(float(tf["o"]), 2)]})
+
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -306,11 +438,11 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
             "refId": "img_0",
             "sr": 1,
             "ks": {
-                "o": {"a": 1, "k": op_keys},
-                "r": {"a": 1, "k": rot_keys},
-                "p": {"a": 1, "k": pos_keys},
+                "o": {"a": 1, "k": make_tg_kf(op_k, dim=1)},
+                "r": {"a": 1, "k": make_tg_kf(rot_k, dim=1)},
+                "p": {"a": 1, "k": make_tg_kf(pos_k, dim=2)},
                 "a": {"a": 0, "k": [round(w / 2.0, 2), round(h / 2.0, 2), 0]},
-                "s": {"a": 1, "k": scale_keys},
+                "s": {"a": 1, "k": make_tg_kf(scale_k, dim=3)},
             },
             "ao": 0,
             "ip": 0,
@@ -319,27 +451,27 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
             "bm": 0,
         })
 
-    lottie = {
-        "v": "5.5.2",
-        "fr": fps,
-        "ip": 0,
-        "op": total_frames,
-        "w": 512,
-        "h": 512,
-        "nm": "AnimatedSticker",
-        "ddd": 0,
-        "assets": assets,
-        "layers": layers,
-        "tgs": 1,
-    }
+        lottie = {
+            "v": "5.5.2",
+            "fr": fps,
+            "ip": 0,
+            "op": total_frames,
+            "w": 512,
+            "h": 512,
+            "nm": "AnimatedSticker",
+            "ddd": 0,
+            "assets": assets,
+            "layers": layers,
+            "tgs": 1,
+        }
 
-    raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-    out = io.BytesIO()
-    with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
-        gz.write(raw_json)
-    result = out.getvalue()
-    gc.collect()
-    return result
+        raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
+        out = io.BytesIO()
+        with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=9) as gz:
+            gz.write(raw_json)
+        result = out.getvalue()
+        gc.collect()
+        return result
 
 
 def format_status(session: dict) -> str:
@@ -350,12 +482,17 @@ def format_status(session: dict) -> str:
         eff_text = "🎭 Эффект: *" + eff_name + "*"
     sp_name = SPEED_MODES.get(session["speed"], ("Норма", 1.0))[0]
     in_name = INTENSITY_MODES.get(session["intensity"], ("Средне", 1.0))[0]
-    mode_name = "Вектор (Стикер)" if session["mode"] == "vector" else "HD (Большой файл)"
+    mode_map = {
+        "smooth": "✨ Гладкий (Стикер)",
+        "pixel": "👾 Пиксель (Стикер)",
+        "hd": "🖼 HD (Большой файл)",
+    }
+    mode_name = mode_map.get(session["mode"], "✨ Гладкий (Стикер)")
     lines = [
         "⚙️ *Настройки анимации:*",
         eff_text,
         "⏱ Скорость: *" + str(sp_name) + "* | 💪 Сила: *" + str(in_name) + "*",
-        "🖼 Режим: *" + str(mode_name) + "*",
+        "🎨 Стиль: *" + str(mode_name) + "*",
         "",
         "Выберите эффект из 74 вариантов или отправьте текстом своё описание движения:",
     ]
@@ -367,7 +504,7 @@ async def send_tgs_result(message: types.Message, session: dict):
         await message.answer("⚠️ Сначала отправьте картинку (фото, PNG-файл или статичный стикер).")
         return
 
-    wait_msg = await message.answer("⏳ Генерирую `.tgs` стикер (60 FPS)...", parse_mode=ParseMode.MARKDOWN)
+    wait_msg = await message.answer("⏳ Генерирую плавный `.tgs` стикер (60 FPS)...", parse_mode=ParseMode.MARKDOWN)
     try:
         tgs_data = await asyncio.to_thread(
             create_tgs_bytes,
@@ -382,7 +519,7 @@ async def send_tgs_result(message: types.Message, session: dict):
         sticker_file = BufferedInputFile(tgs_data, filename="sticker.tgs")
 
         sent_as_sticker = False
-        if size_kb <= 64.0 and session["mode"] == "vector":
+        if size_kb <= 64.0 and session["mode"] in ("smooth", "pixel"):
             try:
                 await message.answer_sticker(sticker=sticker_file)
                 sent_as_sticker = True
@@ -395,7 +532,7 @@ async def send_tgs_result(message: types.Message, session: dict):
         else:
             caption = (
                 f"🎬 Файл `.tgs` готов ({size_kb:.1f} КБ).\n"
-                f"ℹ️ Для отправки живым стикером используйте режим «Вектор» (до 64 КБ)."
+                f"ℹ️ Для отправки живым стикером выберите «✨ Гладкий» или «👾 Пиксель» (до 64 КБ)."
             )
         await message.answer_document(document=doc_file, caption=caption, parse_mode=ParseMode.MARKDOWN)
     except Exception as e:
