@@ -50,7 +50,7 @@ def get_session(user_id: int) -> dict:
             "custom_prompt": "",
             "speed": "normal",
             "intensity": "medium",
-            "mode": "hd",
+            "mode": "vector",
             "page": 0,
             "tab": "std",
         }
@@ -63,7 +63,7 @@ def build_keyboard(session: dict) -> InlineKeyboardMarkup:
     current_effect = session.get("effect", "bounce")
     speed = session.get("speed", "normal")
     intensity = session.get("intensity", "medium")
-    mode = session.get("mode", "hd")
+    mode = session.get("mode", "vector")
 
     rows = []
 
@@ -111,11 +111,11 @@ def build_keyboard(session: dict) -> InlineKeyboardMarkup:
         int_row.append(InlineKeyboardButton(text=f"{mark}{in_label}", callback_data=f"int:{in_key}"))
     rows.append(int_row)
 
-    hd_label = "✅ HD (Чёткий)" if mode == "hd" else "HD (Чёткий)"
-    vec_label = "✅ Вектор (Пиксели)" if mode == "vector" else "Вектор (Пиксели)"
+    vec_label = "✅ Вектор (Стикер)" if mode == "vector" else "Вектор (Стикер)"
+    hd_label = "✅ HD (Большой файл)" if mode == "hd" else "HD (Большой файл)"
     rows.append([
-        InlineKeyboardButton(text=hd_label, callback_data="mode:hd"),
         InlineKeyboardButton(text=vec_label, callback_data="mode:vector"),
+        InlineKeyboardButton(text=hd_label, callback_data="mode:hd"),
     ])
 
     rows.append([
@@ -160,9 +160,9 @@ def build_vector_shapes(img: Image.Image) -> list:
                 r2, g2, b2, a2 = arr[y, x + run_len]
                 if (
                     a2 >= 20
-                    and abs(int(r) - int(r2)) <= 6
-                    and abs(int(g) - int(g2)) <= 6
-                    and abs(int(b) - int(b2)) <= 6
+                    and abs(int(r) - int(r2)) <= 8
+                    and abs(int(g) - int(g2)) <= 8
+                    and abs(int(b) - int(b2)) <= 8
                     and abs(int(a) - int(a2)) <= 15
                 ):
                     run_len += 1
@@ -257,7 +257,7 @@ def create_tgs_bytes(image_bytes: bytes, effect: str, custom_prompt: str, speed:
             "bm": 0,
         })
     else:
-        img = prepare_image(image_bytes, 420)
+        img = prepare_image(image_bytes, 360)
         w, h = img.size
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
@@ -322,7 +322,7 @@ def format_status(session: dict) -> str:
         eff_text = "🎭 Эффект: *" + eff_name + "*"
     sp_name = SPEED_MODES.get(session["speed"], ("Норма", 1.0))[0]
     in_name = INTENSITY_MODES.get(session["intensity"], ("Средне", 1.0))[0]
-    mode_name = "HD (Чёткий)" if session["mode"] == "hd" else "Вектор (Пиксели)"
+    mode_name = "Вектор (Стикер)" if session["mode"] == "vector" else "HD (Большой файл)"
     lines = [
         "⚙️ *Настройки анимации:*",
         eff_text,
@@ -351,12 +351,25 @@ async def send_tgs_result(message: types.Message, session: dict):
             session["mode"],
         )
         size_kb = len(tgs_data) / 1024.0
-        caption = f"🎬 Готово! Размер файла: {size_kb:.1f} КБ"
-        if size_kb > 64:
-            caption += "\n⚠️ Файл больше 64 КБ — для @Stickers переключите режим на «Вектор»."
+        sticker_file = BufferedInputFile(tgs_data, filename="sticker.tgs")
 
-        doc = BufferedInputFile(tgs_data, filename="sticker.tgs")
-        await message.answer_document(document=doc, caption=caption)
+        sent_as_sticker = False
+        if size_kb <= 64.0 and session["mode"] == "vector":
+            try:
+                await message.answer_sticker(sticker=sticker_file)
+                sent_as_sticker = True
+            except Exception as st_err:
+                logger.warning(f"Не удалось отправить как стикер, отправляю файлом: {st_err}")
+
+        doc_file = BufferedInputFile(tgs_data, filename="sticker.tgs")
+        if sent_as_sticker:
+            caption = f"✅ Стикер готов ({size_kb:.1f} КБ). Файл `.tgs` для загрузки в @Stickers:"
+        else:
+            caption = (
+                f"🎬 Файл `.tgs` готов ({size_kb:.1f} КБ).\n"
+                f"ℹ️ Telegram отображает как стикер только векторные `.tgs` до 64 КБ (переключите режим на «Вектор»)."
+            )
+        await message.answer_document(document=doc_file, caption=caption, parse_mode=ParseMode.MARKDOWN)
     except Exception as e:
         logger.exception("Ошибка генерации TGS")
         await message.answer(f"❌ Ошибка при сборке анимации: {e}")
