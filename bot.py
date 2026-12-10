@@ -4,7 +4,6 @@ import re
 import json
 import gzip
 import math
-import time
 import asyncio
 import logging
 import xml.etree.ElementTree as ET
@@ -381,14 +380,8 @@ def load_any_image(raw_bytes: bytes, filename: str = "") -> Image.Image:
     return img.convert("RGBA")
 
 # ==========================================
-# 4. БЫСТРЫЙ ПОСТРОИТЕЛЬ TGS + ПУБЛИКАЦИЯ КАК ЖИВОЙ СТИКЕР
+# 4. ПОСТРОИТЕЛЬ TGS (СТРОГИЙ ВАЛИДАТОР TELEGRAM: КЛЮЧИ + s/e + ВЕКТОР)
 # ==========================================
-# ВАЖНО: Telegram Bot API при вызове sendSticker с одиночным файлом без привязки
-# к стикерпаку (sticker set) отправляет его в чат как обычный документ ("File")!
-# Чтобы бот отправлял в чат НАСТОЯЩИЙ ЖИВОЙ СТИКЕР, стикер загружается во временный
-# служебный стикерпак бота (createNewStickerSet / addStickerToSet -> getStickerSet ->
-# sendSticker(file_id) -> deleteStickerFromSet). Это занимает ~0.5 сек и даёт 100% стикер!
-
 def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 72, crisp: bool = False) -> list:
     resample = Image.Resampling.NEAREST if crisp else Image.Resampling.LANCZOS
     small = img.resize((grid_size, grid_size), resample=resample)
@@ -436,23 +429,29 @@ def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 72, crisp: boo
             color_rects[key].append((cx, cy, w, h))
             x += run_len
 
+    # Если картинка полностью пустая, добавляем прозрачный 1x1 элемент, чтобы слой не был пустым
+    if not color_rects:
+        color_rects[(0, 0, 0, 0)] = [(256.0, 256.0, 1.0, 1.0)]
+
     shapes = []
-    for (r, g, b, a), rects in color_rects.items():
+    for idx_g, ((r, g, b, a), rects) in enumerate(color_rects.items()):
         items = []
-        for (cx, cy, w, h) in rects:
+        for idx_r, (cx, cy, w, h) in enumerate(rects):
             items.append({
                 "ty": "rc",
                 "d": 1,
                 "s": {"a": 0, "k": [round(w, 2), round(h, 2)]},
                 "p": {"a": 0, "k": [round(cx, 2), round(cy, 2)]},
-                "r": {"a": 0, "k": 0}
+                "r": {"a": 0, "k": 0},
+                "nm": f"R{idx_r}"
             })
         items.append({
             "ty": "fl",
             "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
             "o": {"a": 0, "k": round((a / 255.0) * 100.0, 1)},
             "r": 1,
-            "bm": 0
+            "bm": 0,
+            "nm": "Fill"
         })
         items.append({
             "ty": "tr",
@@ -460,12 +459,17 @@ def vectorize_image_rle_shapes(img: Image.Image, grid_size: int = 72, crisp: boo
             "a": {"a": 0, "k": [0, 0]},
             "s": {"a": 0, "k": [100, 100]},
             "r": {"a": 0, "k": 0},
-            "o": {"a": 0, "k": 100}
+            "o": {"a": 0, "k": 100},
+            "sk": {"a": 0, "k": 0},
+            "sa": {"a": 0, "k": 0}
         })
         shapes.append({
             "ty": "gr",
             "it": items,
-            "bm": 0
+            "np": len(rects),
+            "cix": 2,
+            "bm": 0,
+            "nm": f"G{idx_g}"
         })
     return shapes
 
@@ -499,15 +503,26 @@ def create_text_image(text: str) -> Image.Image:
     return img
 
 def make_lottie_keyframes(raw_points):
+    """
+    Формирует ключевые кадры строго по схеме Lottie v5.5.2 (Bodymovin),
+    которую требует валидатор Telegram TGS: каждый интервал содержит t, s, e, i, o!
+    (Без 'e' сервер Telegram возвращает Bad Request: wrong file type!)
+    """
     n = len(raw_points)
     kfs = []
-    for idx, (t, val) in enumerate(raw_points):
-        kf = {"t": t, "s": val}
-        if idx < n - 1:
-            dim = len(val)
-            kf["i"] = {"x": [0.42] * dim, "y": [1.0] * dim}
-            kf["o"] = {"x": [0.58] * dim, "y": [0.0] * dim}
-        kfs.append(kf)
+    for idx in range(n - 1):
+        t0, s_val = raw_points[idx]
+        _, e_val = raw_points[idx + 1]
+        dim = len(s_val)
+        kfs.append({
+            "t": t0,
+            "s": s_val,
+            "e": e_val,
+            "i": {"x": [0.42] * dim, "y": [1.0] * dim},
+            "o": {"x": [0.58] * dim, "y": [0.0] * dim},
+        })
+    last_t, last_val = raw_points[-1]
+    kfs.append({"t": last_t, "s": last_val})
     return kfs
 
 def compute_keyframes(anim_id: str, total_frames: int, amp: float):
@@ -696,14 +711,17 @@ def compute_keyframes(anim_id: str, total_frames: int, amp: float):
     )
 
 def build_tgs_bytes(img: Image.Image, anim_id: str, speed: str, intensity: str, quality: str) -> bytes:
-    """Быстрая генерация TGS (< 0.15 сек) строго в лимит 64 КБ Telegram."""
+    """
+    Генерирует валидный TGS строго по правилам Telegram (strict 60 FPS, <= 180 кадров,
+    <= 64 КБ, s/e/i/o во всех ключевых кадрах).
+    """
     fps = 60
+    # Telegram ограничивает длительность TGS максимум 3 секундами (180 кадров при 60 FPS)
     dur_map = {"slow": 180, "normal": 120, "fast": 60}
     amp_map = {"weak": 0.55, "medium": 1.0, "strong": 1.5}
     total_frames = dur_map.get(speed, 120)
     amp = amp_map.get(intensity, 1.0)
 
-    # Сразу выбираем оптимальную сетку без многократных пересчётов
     if quality == "pixel":
         grids = [32, 24]
         crisp = True
@@ -762,10 +780,6 @@ def build_tgs_bytes(img: Image.Image, anim_id: str, speed: str, intensity: str, 
 BOT_USERNAME = None
 
 async def send_real_animated_sticker(chat_id: int, user_id: int, tgs_data: bytes):
-    """
-    Отправляет в чат НАСТОЯЩИЙ ЖИВОЙ СТИКЕР (не серый файл!), регистрируя его
-    во временном служебном наборе стикеров бота и отправляя по file_id.
-    """
     global BOT_USERNAME
     if not BOT_USERNAME:
         me = await bot.get_me()
@@ -799,7 +813,6 @@ async def send_real_animated_sticker(chat_id: int, user_id: int, tgs_data: bytes
     latest_sticker = sticker_set.stickers[-1]
     await bot.send_sticker(chat_id=chat_id, sticker=latest_sticker.file_id)
 
-    # Очищаем служебный набор, чтобы не забивать лимит 120 стикеров
     for old_st in sticker_set.stickers[:-1]:
         try:
             await bot.delete_sticker_from_set(sticker=old_st.file_id)
@@ -1009,6 +1022,7 @@ async def handle_callbacks(call: types.CallbackQuery):
             await call.answer("Сначала отправь картинку (PNG/SVG) или нажми «Свой текст»!", show_alert=True)
             return
         await call.answer("⏳ Создаю живой стикер...")
+        tgs_data = b""
         try:
             tgs_data = await asyncio.to_thread(
                 build_tgs_bytes,
@@ -1020,9 +1034,9 @@ async def handle_callbacks(call: types.CallbackQuery):
             )
             await send_real_animated_sticker(call.message.chat.id, uid, tgs_data)
         except Exception as e:
-            # Фолбэк на случай ошибки создания набора стикеров
             await call.message.answer(f"⚠️ Не удалось отправить как стикер ({e}), отправляю файлом:")
-            await call.message.answer_document(BufferedInputFile(tgs_data, filename=f"{st['anim']}.tgs"))
+            if tgs_data:
+                await call.message.answer_document(BufferedInputFile(tgs_data, filename=f"{st['anim']}.tgs"))
         return
 
     try:
