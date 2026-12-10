@@ -132,7 +132,7 @@ for eid, lbl in EMOTION_EFFECTS:
     ALL_EFFECTS[eid] = ("emo", lbl)
 
 # ==========================================
-# 3. ВЕКТОРИЗАТОР С ГЛАДКИМИ КОНТУРАМИ (MARCHING SQUARES + RDP + CHAIKIN)
+# 3. ВЕКТОРИЗАТОР С ЗАЩИТОЙ ОСТРЫХ УГЛОВ
 # ==========================================
 def quantize_color(r, g, b, step=24):
     qr = min(255, int(round(r / step) * step))
@@ -191,8 +191,24 @@ def chaikin_smooth(poly, iterations=1):
         new_pts = []
         n = len(pts)
         for i in range(n):
+            p_prev = pts[(i - 1) % n]
             p0 = pts[i]
             p1 = pts[(i + 1) % n]
+
+            v1x, v1y = p0[0] - p_prev[0], p0[1] - p_prev[1]
+            v2x, v2y = p1[0] - p0[0], p1[1] - p0[1]
+            len1 = math.hypot(v1x, v1y)
+            len2 = math.hypot(v2x, v2y)
+
+            keep_corner = False
+            if len1 > 0 and len2 > 0:
+                cos_a = (v1x * v2x + v1y * v2y) / (len1 * len2)
+                if cos_a < 0.7:
+                    keep_corner = True
+
+            if keep_corner:
+                new_pts.append(p0)
+
             q = (0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1])
             r = (0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1])
             new_pts.append(q)
@@ -200,7 +216,7 @@ def chaikin_smooth(poly, iterations=1):
         pts = new_pts
     return pts
 
-def extract_smooth_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65, smooth_iters=1):
+def extract_smooth_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.22, smooth_iters=0):
     segments = {}
     def add_seg(p1, p2):
         if p1 == p2:
@@ -286,7 +302,7 @@ def extract_smooth_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=
                 polygons.append(scaled)
     return polygons
 
-def vectorize_image_smooth(img_bytes, grid_size=180, max_colors=8, epsilon=0.65, smooth_iters=1):
+def vectorize_image_smooth(img_bytes, grid_size=320, max_colors=12, epsilon=0.22, smooth_iters=0):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
     bbox = im.getbbox()
     if bbox:
@@ -296,7 +312,6 @@ def vectorize_image_smooth(img_bytes, grid_size=180, max_colors=8, epsilon=0.65,
     if orig_w == 0 or orig_h == 0:
         return []
 
-    # Крупный размер самой иконки в рамках 512x512 с безопасным запасом от краёв
     target_max = 468.0
     fit_scale = min(target_max / orig_w, target_max / orig_h)
     final_w = orig_w * fit_scale
@@ -402,13 +417,8 @@ def vectorize_image_smooth(img_bytes, grid_size=180, max_colors=8, epsilon=0.65,
 
 # ==========================================
 # 4. ГЕНЕРАТОР АНИМАЦИИ LOTTIE (.TGS, 60 FPS)
-# СБАЛАНСИРОВАННАЯ АМПЛИТУДА + БЕЗОПАСНОЕ УДЕРЖАНИЕ В РАМКАХ 512x512
 # ==========================================
 def clamp_to_canvas(px, py, sx, sy, rot_deg, base_radius=234.0, margin=10.0):
-    """
-    Удерживает объект внутри холста [margin, 512 - margin] при любых наклонах,
-    масштабах и смещениях, чтобы иконка была крупной, но почти не выходила за края.
-    """
     rad = math.radians(abs(rot_deg))
     c = abs(math.cos(rad))
     s = abs(math.sin(rad))
@@ -465,7 +475,7 @@ def build_keyframes(effect_id, total_frames=120):
         rot = 0.0
         op = 100.0
 
-        # --- ОБЫЧНЫЕ ЭФФЕКТЫ (СБАЛАНСИРОВАННАЯ АМПЛИТУДА) ---
+        # --- ОБЫЧНЫЕ ЭФФЕКТЫ ---
         if effect_id == "pulse":
             s = 100.0 + 14.0 * math.sin(ang * 2)
             sx, sy = s, s
@@ -626,7 +636,7 @@ def build_keyframes(effect_id, total_frames=120):
             rot = 18.0 * math.sin(ang * 2)
             py = 256.0 - 24.0 * abs(math.sin(ang * 2))
 
-        # --- 20 ЭМОЦИЙ (СБАЛАНСИРОВАННАЯ ВЫРАЗИТЕЛЬНОСТЬ В ЭМОДЗИ) ---
+        # --- 20 ЭМОЦИЙ ---
         elif effect_id == "emo_anger":
             swell = 0.5 - 0.5 * math.cos(ang)
             px = 256.0 + (11.0 + 13.0 * swell) * math.sin(ang * 16)
@@ -864,7 +874,6 @@ def build_keyframes(effect_id, total_frames=120):
             sy = 100.0 + 18.0 * jump - 12.0 * squash
             rot = 16.0 * math.sin(ang * 3)
 
-        # Мягко удерживаем крупную иконку в рамках 512x512, чтобы не обрезалась
         px, py, sx, sy = clamp_to_canvas(px, py, sx, sy, rot)
 
         pos_kf.append({"t": t, "s": [round(px, 1), round(py, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
@@ -883,11 +892,11 @@ def generate_tgs(img_bytes, effect_id):
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
 
     presets = [
-        (220, 10, 0.55, 1),
-        (180, 8, 0.70, 1),
-        (140, 6, 0.85, 1),
-        (110, 5, 1.05, 1),
-        (85, 4, 1.30, 0),
+        (320, 12, 0.22, 0),
+        (260, 10, 0.30, 1),
+        (200, 8, 0.45, 1),
+        (150, 6, 0.65, 1),
+        (110, 5, 0.90, 0),
     ]
 
     best_tgs = None
@@ -992,7 +1001,6 @@ def build_keyboard(cat="std", page=0):
     chunk = effects_list[start:start + per_page]
 
     rows = []
-    # Верхняя панель переключения категорий (голубые - обычные, розовые - эмоции)
     std_tab = f"🔵 Обычные ({len(STANDARD_EFFECTS)}) •" if cat == "std" else f"🔵 Обычные ({len(STANDARD_EFFECTS)})"
     emo_tab = f"🩷 Эмоции ({len(EMOTION_EFFECTS)}) •" if cat == "emo" else f"🩷 Эмоции ({len(EMOTION_EFFECTS)})"
     rows.append([
