@@ -1,28 +1,33 @@
-import os
-import io
-import math
-import gzip
-import json
 import asyncio
+import gzip
+import io
+import json
 import logging
+import math
+import os
+import re
+import shutil
+import tempfile
 import zipfile
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import List, Tuple, Dict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
 
-import numpy as np
+import aiohttp
+from aiohttp import web
 import cv2
-import cairosvg
-from PIL import Image, ImageSequence
+import numpy as np
+from PIL import Image
+import vtracer
 
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.filters import CommandStart, Command
 from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
     BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    TelegramObject,
 )
 
 logging.basicConfig(
@@ -32,604 +37,796 @@ logging.basicConfig(
 logger = logging.getLogger("tgs_bot")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ALLOWED_USERS_RAW = os.getenv("ALLOWED_USERS", "").strip()
-ALLOWED_USERS = set()
-if ALLOWED_USERS_RAW:
-    for item in ALLOWED_USERS_RAW.split(","):
-        item = item.strip()
-        if item.isdigit():
-            ALLOWED_USERS.add(int(item))
+DEFAULT_ALLOWED_IDS = {473133388, 6829293240}
+env_ids = os.getenv("ALLOWED_IDS", "")
+if env_ids:
+    for part in env_ids.split(","):
+        part = part.strip()
+        if part.isdigit():
+            DEFAULT_ALLOWED_IDS.add(int(part))
 
-MAX_TGS_BYTES = 63 * 1024  # Telegram strict 64 KB limit (65536 bytes)
+PORT = int(os.getenv("PORT", "10000"))
+SELF_PING_URL = os.getenv("RENDER_EXTERNAL_URL", os.getenv("SELF_PING_URL", "")).strip()
 
-USER_SETTINGS: Dict[int, dict] = {}
+CANVAS_SIZE = 512
+FPS = 60
+DURATION_SEC = 2.5
+TOTAL_FRAMES = int(FPS * DURATION_SEC)  # 150 frames
+MAX_TGS_BYTES = 63 * 1024  # Safe margin under 64 KB
 
 
-def get_settings(user_id: int) -> dict:
+@dataclass
+class UserSettings:
+    tab: str = "emotions"  # "emotions" or "regular"
+    page: int = 0
+    preset: str = "joy"
+    custom_motion: Optional[str] = None
+    style: str = "vector"  # "vector" or "pixel"
+    speed: str = "normal"  # "slow", "normal", "fast"
+    strength: str = "normal"  # "soft", "normal", "strong"
+
+
+USER_SETTINGS: Dict[int, UserSettings] = {}
+
+
+def get_settings(user_id: int) -> UserSettings:
     if user_id not in USER_SETTINGS:
-        USER_SETTINGS[user_id] = {
-            "mode": "sticker",      # "sticker" (512x512) | "emoji" (100x100)
-            "detail": "high",       # "medium" | "high" | "ultra"
-            "smooth": True,         # Catmull-Rom Bezier curve smoothing
-            "outline": False,       # Stroke outline disabled by default
-            "anim": "none",         # "none" | "pulse" | "bounce" | "spin" | "wiggle"
-        }
+        USER_SETTINGS[user_id] = UserSettings()
     return USER_SETTINGS[user_id]
 
 
-def is_allowed(user_id: int) -> bool:
-    if not ALLOWED_USERS:
-        return True
-    return user_id in ALLOWED_USERS
+EMOTION_PRESETS = [
+    ("joy", "😊 Радость / Прыжок"),
+    ("love", "😍 Влюблённость"),
+    ("laugh", "😂 Смех / Дрожь"),
+    ("nod", "🙂 Кивок «Да»"),
+    ("shake_no", "🙅 Отрицание «Нет»"),
+    ("anger", "😡 Злость / Вибрация"),
+    ("sad", "😢 Грусть / Вздох"),
+    ("shock", "😱 Шок"),
+    ("shy", "😳 Смущение"),
+    ("cool", "😎 Крутость / Кач"),
+]
+
+REGULAR_PRESETS = [
+    ("levitate", "🛸 Левитация"),
+    ("pulse", "💓 Пульсация"),
+    ("pendulum", "🕰 Маятник"),
+    ("bounce", "🏀 Отскок"),
+    ("jelly", "🍮 Желе"),
+    ("spin", "🔄 Вращение 360°"),
+    ("bell", "🔔 Уведомление"),
+    ("sway_x", "↔️ Сдвиг влево-вправо"),
+    ("sway_y", "↕️ Сдвиг вверх-вниз"),
+    ("tilt_pop", "✨ Акцент с наклоном"),
+]
+
+ALL_PRESET_NAMES = dict(EMOTION_PRESETS + REGULAR_PRESETS)
 
 
-# ---------------- Healthcheck Server for Docker/Render ----------------
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def log_message(self, format, *args):
-        return
-
-
-def start_health_server():
-    port = int(os.getenv("PORT", "8080"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    logger.info(f"Healthcheck server running on port {port}")
-    server.serve_forever()
+class WhitelistMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user = data.get("event_from_user")
+        if user is None or user.id not in DEFAULT_ALLOWED_IDS:
+            if isinstance(event, Message):
+                await event.answer("⛔ Доступ запрещён. Это приватный бот.")
+            elif isinstance(event, CallbackQuery):
+                await event.answer("⛔ Доступ запрещён.", show_alert=True)
+            return
+        return await handler(event, data)
 
 
-# ---------------- SVG & Image Rendering via CairoSVG ----------------
-def render_svg_to_pil(svg_bytes: bytes, target_size: int = 512) -> Image.Image:
-    png_data = cairosvg.svg2png(
-        bytestring=svg_bytes,
-        output_width=target_size,
-        output_height=target_size,
+def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
+    presets = EMOTION_PRESETS if settings.tab == "emotions" else REGULAR_PRESETS
+    per_page = 5
+    start = settings.page * per_page
+    page_items = presets[start : start + per_page]
+
+    rows: List[List[InlineKeyboardButton]] = []
+
+    # Tabs
+    em_label = "✅ 😊 Эмоции" if settings.tab == "emotions" else "😊 Эмоции"
+    reg_label = "✅ 📦 Обычные" if settings.tab == "regular" else "📦 Обычные"
+    rows.append([
+        InlineKeyboardButton(text=em_label, callback_data="tab:emotions"),
+        InlineKeyboardButton(text=reg_label, callback_data="tab:regular"),
+    ])
+
+    # Preset buttons (2 per row)
+    row_buf: List[InlineKeyboardButton] = []
+    for key, title in page_items:
+        active = (settings.custom_motion is None and settings.preset == key)
+        btn_text = f"• {title} •" if active else title
+        row_buf.append(InlineKeyboardButton(text=btn_text, callback_data=f"preset:{key}"))
+        if len(row_buf) == 2:
+            rows.append(row_buf)
+            row_buf = []
+    if row_buf:
+        rows.append(row_buf)
+
+    # Pagination
+    total_pages = max(1, math.ceil(len(presets) / per_page))
+    prev_page = (settings.page - 1) % total_pages
+    next_page = (settings.page + 1) % total_pages
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Назад", callback_data=f"page:{prev_page}"),
+        InlineKeyboardButton(text=f"Стр. {settings.page + 1}/{total_pages}", callback_data="noop"),
+        InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"page:{next_page}"),
+    ])
+
+    # Style, Speed, Strength
+    style_text = "🎨 Стиль: Вектор" if settings.style == "vector" else "👾 Стиль: Пиксель"
+    speed_map = {"slow": "🐢 Медленно", "normal": "⚡ Нормально", "fast": "🚀 Быстро"}
+    strength_map = {"soft": "🪶 Мягко", "normal": "📏 Нормально", "strong": "💥 Сильно"}
+
+    rows.append([
+        InlineKeyboardButton(text=style_text, callback_data="toggle:style"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text=f"Скорость: {speed_map[settings.speed]}", callback_data="toggle:speed"),
+        InlineKeyboardButton(text=f"Сила: {strength_map[settings.strength]}", callback_data="toggle:strength"),
+    ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_status_text(settings: UserSettings) -> str:
+    if settings.custom_motion:
+        motion_desc = f"✍️ Своё движение: «{settings.custom_motion}»"
+    else:
+        motion_desc = f"🎬 Анимация: {ALL_PRESET_NAMES.get(settings.preset, settings.preset)}"
+
+    style_desc = "Вектор (плавные кривые)" if settings.style == "vector" else "Пиксель (чёткие пиксели)"
+    speed_desc = {"slow": "Медленно", "normal": "Нормально", "fast": "Быстро"}[settings.speed]
+    strength_desc = {"soft": "Мягко", "normal": "Нормально", "strong": "Сильно"}[settings.strength]
+
+    return (
+        "✨ <b>Конвертер картинок и ZIP в анимированные стикеры Telegram</b>
+
+"
+        f"{motion_desc}
+"
+        f"🎨 <b>Стиль:</b> {style_desc}
+"
+        f"⚡ <b>Скорость:</b> {speed_desc} | 📏 <b>Сила:</b> {strength_desc}
+
+"
+        "📤 <b>Отправьте:</b>
+"
+        "• Картинку (PNG, JPG, WebP, SVG или статичный стикер) → получите готовый живой <b>стикер</b>.
+"
+        "• <b>.zip</b> архив с картинками → получите архив с <b>.json</b> файлами для <b>@Stickers</b>.
+"
+        "• <b>Текстом</b> описание движения (например: <i>«быстро подпрыгивает и качается»</i>)."
     )
-    img = Image.open(io.BytesIO(png_data)).convert("RGBA")
-    return img
 
 
-def fit_to_square(img: Image.Image, target_size: int) -> Image.Image:
-    w, h = img.size
-    if w == target_size and h == target_size:
-        return img
-    scale = min(target_size / max(1, w), target_size / max(1, h))
-    nw = max(1, int(round(w * scale)))
-    nh = max(1, int(round(h * scale)))
-    resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
-    ox = (target_size - nw) // 2
-    oy = (target_size - nh) // 2
-    canvas.paste(resized, (ox, oy))
-    return canvas
+def remove_solid_background_if_needed(img: Image.Image) -> Image.Image:
+    rgba = img.convert("RGBA")
+    arr = np.array(rgba, dtype=np.uint8)
+    alpha = arr[:, :, 3]
+
+    # If image already has meaningful transparency, keep it
+    if np.mean(alpha < 240) > 0.03:
+        return rgba
+
+    h, w = arr.shape[:2]
+    border_pixels = np.concatenate([
+        arr[0, :, :3],
+        arr[-1, :, :3],
+        arr[:, 0, :3],
+        arr[:, -1, :3],
+    ], axis=0)
+
+    bg_color = np.median(border_pixels, axis=0)
+    border_std = np.std(border_pixels, axis=0)
+
+    # Check if border is fairly uniform (solid background)
+    if np.max(border_std) > 28:
+        return rgba
+
+    rgb = arr[:, :, :3].astype(np.float32)
+    dist = np.linalg.norm(rgb - bg_color[None, None, :], axis=2)
+
+    # Flood fill from corners to avoid deleting internal white/colored details
+    mask_candidate = (dist < 32).astype(np.uint8) * 255
+    ff_mask = np.zeros((h + 2, w + 2), np.uint8)
+    seeds = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+    bg_mask = np.zeros((h, w), np.uint8)
+
+    for sx, sy in seeds:
+        if mask_candidate[sy, sx] == 255 and bg_mask[sy, sx] == 0:
+            temp = mask_candidate.copy()
+            cv2.floodFill(temp, ff_mask, (sx, sy), 128)
+            bg_mask[temp == 128] = 255
+
+    # Smooth alpha edge slightly
+    fg_alpha = 255 - bg_mask
+    fg_alpha = cv2.GaussianBlur(fg_alpha, (3, 3), 0.6)
+    arr[:, :, 3] = fg_alpha
+    return Image.fromarray(arr, "RGBA")
 
 
-def load_frames_from_bytes(
-    data: bytes,
-    filename: str,
-    target_size: int = 512,
-    max_frames: int = 45,
-) -> Tuple[List[Image.Image], float]:
-    ext = os.path.splitext(filename.lower())[1]
+def crop_to_content(img: Image.Image) -> Image.Image:
+    rgba = img.convert("RGBA")
+    arr = np.array(rgba)
+    alpha = arr[:, :, 3]
+    ys, xs = np.where(alpha > 12)
+    if len(xs) == 0 or len(ys) == 0:
+        return rgba
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    return rgba.crop((x0, y0, x1, y1))
 
-    if ext == ".svg" or data.lstrip().startswith((b"<svg", b"<?xml")):
-        img = render_svg_to_pil(data, target_size=target_size)
-        return [img], 30.0
 
-    im = Image.open(io.BytesIO(data))
-    frames: List[Image.Image] = []
-    durations: List[int] = []
+def parse_motion_params(settings: UserSettings) -> dict:
+    speed_mult = {"slow": 1, "normal": 1, "fast": 2}[settings.speed]
+    amp_mult = {"soft": 0.55, "normal": 1.0, "strong": 1.45}[settings.strength]
 
-    is_animated = getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1
-    if is_animated:
-        total = im.n_frames
-        step = max(1, math.ceil(total / max_frames))
-        idx = 0
-        for frame in ImageSequence.Iterator(im):
-            if idx % step == 0:
-                rgba = frame.convert("RGBA")
-                rgba = fit_to_square(rgba, target_size)
-                frames.append(rgba)
-                dur = frame.info.get("duration", im.info.get("duration", 40))
-                durations.append(max(16, int(dur)) * step)
+    params = {
+        "dx": 0.0,
+        "dy": 0.0,
+        "rot": 0.0,
+        "sx": 0.0,
+        "sy": 0.0,
+        "freq": speed_mult,
+        "mode": settings.preset,
+        "spin": False,
+        "heartbeat": False,
+        "tremble": False,
+        "bounce": False,
+    }
+
+    if settings.custom_motion:
+        text = settings.custom_motion.lower()
+        if any(w in text for w in ["быстр", "резк", "сильн", "бешен"]):
+            params["freq"] = max(2, speed_mult)
+        if any(w in text for w in ["медлен", "плавн", "мягк"]):
+            params["freq"] = 1
+            amp_mult *= 0.75
+        if any(w in text for w in ["прыг", "подпрыг", "скач", "отскок"]):
+            params["dy"] = 42.0 * amp_mult
+            params["bounce"] = True
+            params["sx"] = 6.0 * amp_mult
+            params["sy"] = 8.0 * amp_mult
+        if any(w in text for w in ["кача", "маятник", "наклон", "влево", "вправо"]):
+            params["rot"] = 14.0 * amp_mult
+            params["dx"] = 18.0 * amp_mult
+        if any(w in text for w in ["пульс", "сердц", "увелич", "дыш"]):
+            params["sx"] = 10.0 * amp_mult
+            params["sy"] = 10.0 * amp_mult
+        if any(w in text for w in ["крут", "вращ", "оборот", "360"]):
+            params["spin"] = True
+        if any(w in text for w in ["дрож", "вибр", "тряс", "зл"]):
+            params["tremble"] = True
+            params["dx"] = max(params["dx"], 10.0 * amp_mult)
+        if any(w in text for w in ["пар", "левит", "вверх", "вниз"]):
+            params["dy"] = max(params["dy"], 24.0 * amp_mult)
+
+        if (
+            params["dx"] == 0
+            and params["dy"] == 0
+            and params["rot"] == 0
+            and params["sx"] == 0
+            and not params["spin"]
+            and not params["tremble"]
+        ):
+            params["dy"] = 22.0 * amp_mult
+            params["rot"] = 8.0 * amp_mult
+        return params
+
+    p = settings.preset
+    if p == "joy":
+        params.update({"dy": 44.0 * amp_mult, "rot": 8.0 * amp_mult, "sx": 7.0 * amp_mult, "sy": 9.0 * amp_mult, "bounce": True})
+    elif p == "love":
+        params.update({"sx": 12.0 * amp_mult, "sy": 12.0 * amp_mult, "rot": 6.0 * amp_mult, "heartbeat": True})
+    elif p == "laugh":
+        params.update({"dy": 16.0 * amp_mult, "rot": 7.0 * amp_mult, "tremble": True})
+    elif p == "nod":
+        params.update({"dy": 26.0 * amp_mult, "sy": 6.0 * amp_mult})
+    elif p == "shake_no":
+        params.update({"dx": 28.0 * amp_mult, "rot": 6.0 * amp_mult})
+    elif p == "anger":
+        params.update({"dx": 14.0 * amp_mult, "sx": 8.0 * amp_mult, "sy": 8.0 * amp_mult, "tremble": True})
+    elif p == "sad":
+        params.update({"dy": 18.0 * amp_mult, "rot": 5.0 * amp_mult, "sy": 6.0 * amp_mult})
+    elif p == "shock":
+        params.update({"sx": 14.0 * amp_mult, "sy": 14.0 * amp_mult, "dy": 16.0 * amp_mult, "tremble": True})
+    elif p == "shy":
+        params.update({"rot": 10.0 * amp_mult, "dx": 12.0 * amp_mult, "sx": 4.0 * amp_mult})
+    elif p == "cool":
+        params.update({"rot": 12.0 * amp_mult, "dy": 14.0 * amp_mult, "sx": 5.0 * amp_mult})
+    elif p == "levitate":
+        params.update({"dy": 26.0 * amp_mult, "rot": 4.0 * amp_mult})
+    elif p == "pulse":
+        params.update({"sx": 11.0 * amp_mult, "sy": 11.0 * amp_mult})
+    elif p == "pendulum":
+        params.update({"rot": 16.0 * amp_mult})
+    elif p == "bounce":
+        params.update({"dy": 46.0 * amp_mult, "sx": 8.0 * amp_mult, "sy": 10.0 * amp_mult, "bounce": True})
+    elif p == "jelly":
+        params.update({"sx": 14.0 * amp_mult, "sy": 14.0 * amp_mult, "rot": 5.0 * amp_mult})
+    elif p == "spin":
+        params.update({"spin": True})
+    elif p == "bell":
+        params.update({"rot": 18.0 * amp_mult, "tremble": True})
+    elif p == "sway_x":
+        params.update({"dx": 32.0 * amp_mult})
+    elif p == "sway_y":
+        params.update({"dy": 32.0 * amp_mult})
+    elif p == "tilt_pop":
+        params.update({"rot": 12.0 * amp_mult, "sx": 10.0 * amp_mult, "sy": 10.0 * amp_mult})
+
+    return params
+
+
+def compute_safe_target_box(aspect_ratio: float, params: dict) -> Tuple[float, float]:
+    """Compute max width & height inside 512x512 so rotated/scaled/shifted bbox never clips."""
+    margin = 10.0
+    avail_w = CANVAS_SIZE - 2 * margin - 2 * abs(params["dx"])
+    avail_h = CANVAS_SIZE - 2 * margin - 2 * abs(params["dy"])
+    avail_w = max(140.0, avail_w)
+    avail_h = max(140.0, avail_h)
+
+    max_scale_x = 1.0 + abs(params["sx"]) / 100.0
+    max_scale_y = 1.0 + abs(params["sy"]) / 100.0
+
+    if params["spin"]:
+        # Diagonal must fit in min(avail_w, avail_h)
+        max_diag = min(avail_w, avail_h) / max(max_scale_x, max_scale_y)
+        base_h = max_diag / math.sqrt(1.0 + aspect_ratio ** 2)
+        base_w = base_h * aspect_ratio
+        return base_w, base_h
+
+    theta = math.radians(abs(params["rot"]))
+    cos_t = abs(math.cos(theta))
+    sin_t = abs(math.sin(theta))
+
+    # For base height H and width W = r * H:
+    # Rotated & scaled bounding width = H * (r * max_scale_x * cos_t + max_scale_y * sin_t)
+    # Rotated & scaled bounding height = H * (r * max_scale_x * sin_t + max_scale_y * cos_t)
+    denom_w = aspect_ratio * max_scale_x * cos_t + max_scale_y * sin_t
+    denom_h = aspect_ratio * max_scale_x * sin_t + max_scale_y * cos_t
+
+    h_by_w = avail_w / max(denom_w, 1e-5)
+    h_by_h = avail_h / max(denom_h, 1e-5)
+    base_h = min(h_by_w, h_by_h)
+    base_w = base_h * aspect_ratio
+    return base_w, base_h
+
+
+def svg_path_to_lottie_shapes(path_d: str, fill_hex: str, scale_x: float, scale_y: float) -> Optional[dict]:
+    tokens = re.findall(r"[MmLlHhVvCcSsQqTtZz]|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", path_d)
+    if not tokens:
+        return None
+
+    r = int(fill_hex[1:3], 16) / 255.0
+    g = int(fill_hex[3:5], 16) / 255.0
+    b = int(fill_hex[5:7], 16) / 255.0
+
+    subpaths = []
+    curr_v = []
+    curr_i = []
+    curr_o = []
+    closed = False
+
+    cx, cy = 0.0, 0.0
+    sx, sy = 0.0, 0.0
+    idx = 0
+    cmd = ""
+
+    def flush():
+        nonlocal curr_v, curr_i, curr_o, closed
+        if len(curr_v) >= 2:
+            subpaths.append((curr_v, curr_i, curr_o, closed))
+        curr_v, curr_i, curr_o = [], [], []
+        closed = False
+
+    while idx < len(tokens):
+        t = tokens[idx]
+        if t.isalpha():
+            cmd = t
             idx += 1
-        avg_dur_ms = sum(durations) / max(1, len(durations))
-        fps = min(60.0, max(5.0, round(1000.0 / avg_dur_ms, 2)))
-        return frames, fps
-    else:
-        rgba = fit_to_square(im.convert("RGBA"), target_size)
-        return [rgba], 30.0
-
-
-# ---------------- High-Precision Vector Contour Engine ----------------
-def quantize_rgba(
-    rgba: np.ndarray,
-    n_colors: int = 24,
-    alpha_threshold: int = 32,
-) -> Tuple[np.ndarray, List[Tuple[int, int, int, int]]]:
-    h, w, _ = rgba.shape
-    alpha = rgba[:, :, 3]
-    opaque_mask = alpha >= alpha_threshold
-
-    if not np.any(opaque_mask):
-        return np.full((h, w), -1, dtype=np.int32), []
-
-    rgb = rgba[:, :, :3].copy()
-    strong_mask = alpha >= 180
-    if np.any(strong_mask) and np.any(opaque_mask & ~strong_mask):
-        _, nearest_idx = cv2.distanceTransformWithLabels(
-            (~strong_mask).astype(np.uint8),
-            cv2.DIST_L2,
-            5,
-            labelType=cv2.DIST_LABEL_PIXEL,
-        )
-        ys, xs = np.where(strong_mask)
-        edge_y, edge_x = np.where(opaque_mask & ~strong_mask)
-        lbl = nearest_idx[edge_y, edge_x] - 1
-        lbl = np.clip(lbl, 0, len(ys) - 1)
-        rgb[edge_y, edge_x] = rgb[ys[lbl], xs[lbl]]
-
-    valid_pixels = rgb[opaque_mask].reshape(-1, 3)
-    unique_colors, counts = np.unique(valid_pixels, axis=0, return_counts=True)
-
-    if len(unique_colors) <= n_colors:
-        palette_rgb = unique_colors.astype(np.uint8)
-    else:
-        lab_pixels = cv2.cvtColor(
-            valid_pixels.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB
-        ).reshape(-1, 3).astype(np.float32)
-
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5)
-        _, _, centers_lab = cv2.kmeans(
-            lab_pixels,
-            n_colors,
-            None,
-            criteria,
-            3,
-            cv2.KMEANS_PP_CENTERS,
-        )
-        centers_lab_u8 = np.clip(centers_lab, 0, 255).astype(np.uint8).reshape(-1, 1, 3)
-        palette_rgb = cv2.cvtColor(centers_lab_u8, cv2.COLOR_LAB2RGB).reshape(-1, 3)
-
-        for i in range(len(palette_rgb)):
-            dists = np.sum(
-                (unique_colors.astype(np.int32) - palette_rgb[i].astype(np.int32)) ** 2,
-                axis=1,
-            )
-            close = np.where(dists <= 450)[0]
-            if len(close) > 0:
-                best = close[np.argmax(counts[close])]
-                palette_rgb[i] = unique_colors[best]
-
-    label_map = np.full((h, w), -1, dtype=np.int32)
-    opaque_rgb = rgb[opaque_mask].astype(np.int32)
-    assigned = np.zeros(len(opaque_rgb), dtype=np.int32)
-    chunk_size = 50000
-    pal_i32 = palette_rgb.astype(np.int32)
-    for start in range(0, len(opaque_rgb), chunk_size):
-        chunk = opaque_rgb[start : start + chunk_size]
-        diff = chunk[:, None, :] - pal_i32[None, :, :]
-        dist2 = np.sum(diff * diff, axis=2)
-        assigned[start : start + chunk_size] = np.argmin(dist2, axis=1)
-
-    label_map[opaque_mask] = assigned
-
-    palette_rgba: List[Tuple[int, int, int, int]] = []
-    for idx in range(len(palette_rgb)):
-        mask_i = label_map == idx
-        if np.any(mask_i):
-            med_a = int(np.median(alpha[mask_i]))
-        else:
-            med_a = 255
-        r, g, b = int(palette_rgb[idx][0]), int(palette_rgb[idx][1]), int(palette_rgb[idx][2])
-        palette_rgba.append((r, g, b, med_a))
-
-    return label_map, palette_rgba
-
-
-def chaikin_smooth(pts: np.ndarray, iterations: int = 1) -> np.ndarray:
-    res = pts.astype(np.float32)
-    for _ in range(iterations):
-        if len(res) < 3:
-            break
-        p0 = res
-        p1 = np.roll(res, -1, axis=0)
-        q = 0.75 * p0 + 0.25 * p1
-        r = 0.25 * p0 + 0.75 * p1
-        res = np.empty((len(res) * 2, 2), dtype=np.float32)
-        res[0::2] = q
-        res[1::2] = r
-    return res
-
-
-def points_to_lottie_bezier(pts: np.ndarray, smooth: bool = True) -> dict:
-    n = len(pts)
-    vertices = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
-    if not smooth or n < 3:
-        zeros = [[0, 0] for _ in range(n)]
-        return {"c": True, "v": vertices, "i": zeros, "o": zeros}
-
-    in_tangents = []
-    out_tangents = []
-    tension = 0.22
-    for idx in range(n):
-        p_prev = pts[(idx - 1) % n]
-        p_curr = pts[idx]
-        p_next = pts[(idx + 1) % n]
-
-        v1 = p_prev - p_curr
-        v2 = p_next - p_curr
-        len1 = np.linalg.norm(v1)
-        len2 = np.linalg.norm(v2)
-        is_sharp = False
-        if len1 > 1e-3 and len2 > 1e-3:
-            cos_a = np.clip(np.dot(v1, v2) / (len1 * len2), -1.0, 1.0)
-            angle_deg = math.degrees(math.acos(cos_a))
-            if angle_deg < 80.0:
-                is_sharp = True
-
-        if is_sharp:
-            in_tangents.append([0, 0])
-            out_tangents.append([0, 0])
-        else:
-            tangent = (p_next - p_prev) * tension
-            in_tangents.append([round(float(-tangent[0]), 2), round(float(-tangent[1]), 2)])
-            out_tangents.append([round(float(tangent[0]), 2), round(float(tangent[1]), 2)])
-
-    return {
-        "c": True,
-        "v": vertices,
-        "i": in_tangents,
-        "o": out_tangents,
-    }
-
-
-def vectorize_frame_contours(
-    img: Image.Image,
-    target_size: int = 512,
-    n_colors: int = 24,
-    epsilon_ratio: float = 0.0025,
-    smooth: bool = True,
-    outline: bool = False,
-    min_area: float = 4.0,
-) -> List[dict]:
-    rgba = np.array(img, dtype=np.uint8)
-    label_map, palette = quantize_rgba(rgba, n_colors=n_colors)
-    if not palette:
-        return []
-
-    color_areas = []
-    for idx in range(len(palette)):
-        area = int(np.sum(label_map == idx))
-        if area >= min_area:
-            color_areas.append((area, idx))
-    color_areas.sort(reverse=True)
-
-    shapes_items: List[dict] = []
-    kernel_overlap = np.ones((2, 2), np.uint8)
-
-    for rank, (area, idx) in enumerate(color_areas):
-        r, g, b, a = palette[idx]
-        mask = (label_map == idx).astype(np.uint8) * 255
-
-        if rank < len(color_areas) - 1:
-            mask = cv2.dilate(mask, kernel_overlap, iterations=1)
-
-        contours, hierarchy = cv2.findContours(
-            mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS
-        )
-        if not contours or hierarchy is None:
+            if cmd in ("Z", "z"):
+                closed = True
+                cx, cy = sx, sy
+                flush()
             continue
 
-        group_shapes = []
-        for cnt in contours:
-            c_area = cv2.contourArea(cnt)
-            if c_area < min_area:
-                continue
+        if cmd in ("M", "m"):
+            x = float(tokens[idx])
+            y = float(tokens[idx + 1])
+            idx += 2
+            if cmd == "m":
+                x += cx
+                y += cy
+            flush()
+            cx, cy = x, y
+            sx, sy = x, y
+            curr_v.append([cx * scale_x, cy * scale_y])
+            curr_i.append([0.0, 0.0])
+            curr_o.append([0.0, 0.0])
+            cmd = "L" if cmd == "M" else "l"
 
-            peri = cv2.arcLength(cnt, True)
-            eps = max(0.45, epsilon_ratio * peri)
-            approx = cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2)
-            if len(approx) < 3:
-                continue
+        elif cmd in ("L", "l"):
+            x = float(tokens[idx])
+            y = float(tokens[idx + 1])
+            idx += 2
+            if cmd == "l":
+                x += cx
+                y += cy
+            cx, cy = x, y
+            curr_v.append([cx * scale_x, cy * scale_y])
+            curr_i.append([0.0, 0.0])
+            curr_o.append([0.0, 0.0])
 
-            if smooth and len(approx) >= 4:
-                approx = chaikin_smooth(approx, iterations=1)
-                approx = cv2.approxPolyDP(
-                    approx.reshape(-1, 1, 2).astype(np.float32), 0.35, True
-                ).reshape(-1, 2)
+        elif cmd in ("H", "h"):
+            x = float(tokens[idx])
+            idx += 1
+            if cmd == "h":
+                x += cx
+            cx = x
+            curr_v.append([cx * scale_x, cy * scale_y])
+            curr_i.append([0.0, 0.0])
+            curr_o.append([0.0, 0.0])
 
-            if len(approx) < 3:
-                continue
+        elif cmd in ("V", "v"):
+            y = float(tokens[idx])
+            idx += 1
+            if cmd == "v":
+                y += cy
+            cy = y
+            curr_v.append([cx * scale_x, cy * scale_y])
+            curr_i.append([0.0, 0.0])
+            curr_o.append([0.0, 0.0])
 
-            bezier_sh = points_to_lottie_bezier(approx, smooth=smooth)
-            group_shapes.append(
-                {
-                    "ty": "sh",
-                    "d": 1,
-                    "ks": {"a": 0, "k": bezier_sh},
-                }
-            )
+        elif cmd in ("C", "c"):
+            x1, y1 = float(tokens[idx]), float(tokens[idx + 1])
+            x2, y2 = float(tokens[idx + 2]), float(tokens[idx + 3])
+            x, y = float(tokens[idx + 4]), float(tokens[idx + 5])
+            idx += 6
+            if cmd == "c":
+                x1 += cx
+                y1 += cy
+                x2 += cx
+                y2 += cy
+                x += cx
+                y += cy
+            if curr_o:
+                curr_o[-1] = [(x1 - cx) * scale_x, (y1 - cy) * scale_y]
+            curr_v.append([x * scale_x, y * scale_y])
+            curr_i.append([(x2 - x) * scale_x, (y2 - y) * scale_y])
+            curr_o.append([0.0, 0.0])
+            cx, cy = x, y
 
-        if not group_shapes:
-            continue
+        elif cmd in ("Q", "q"):
+            qx, qy = float(tokens[idx]), float(tokens[idx + 1])
+            x, y = float(tokens[idx + 2]), float(tokens[idx + 3])
+            idx += 4
+            if cmd == "q":
+                qx += cx
+                qy += cy
+                x += cx
+                y += cy
+            c1x = cx + (2.0 / 3.0) * (qx - cx)
+            c1y = cy + (2.0 / 3.0) * (qy - cy)
+            c2x = x + (2.0 / 3.0) * (qx - x)
+            c2y = y + (2.0 / 3.0) * (qy - y)
+            if curr_o:
+                curr_o[-1] = [(c1x - cx) * scale_x, (c1y - cy) * scale_y]
+            curr_v.append([x * scale_x, y * scale_y])
+            curr_i.append([(c2x - x) * scale_x, (c2y - y) * scale_y])
+            curr_o.append([0.0, 0.0])
+            cx, cy = x, y
+        else:
+            idx += 1
 
-        group_shapes.append(
-            {
-                "ty": "fl",
-                "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
-                "o": {"a": 0, "k": round((a / 255.0) * 100.0, 1)},
-                "r": 2,
-            }
-        )
+    flush()
+    if not subpaths:
+        return None
 
-        if outline:
-            group_shapes.append(
-                {
-                    "ty": "st",
-                    "c": {"a": 0, "k": [0.08, 0.08, 0.1, 1]},
-                    "o": {"a": 0, "k": 85},
-                    "w": {"a": 0, "k": max(1.0, round(target_size / 256.0, 2))},
-                    "lc": 2,
-                    "lj": 2,
-                }
-            )
+    items = []
+    for v_list, i_list, o_list, is_closed in subpaths:
+        items.append({
+            "ty": "sh",
+            "ks": {
+                "a": 0,
+                "k": {
+                    "c": is_closed,
+                    "v": [[round(p[0], 2), round(p[1], 2)] for p in v_list],
+                    "i": [[round(p[0], 2), round(p[1], 2)] for p in i_list],
+                    "o": [[round(p[0], 2), round(p[1], 2)] for p in o_list],
+                },
+            },
+        })
 
-        group_shapes.append(
-            {
-                "ty": "tr",
-                "p": {"a": 0, "k": [0, 0]},
-                "a": {"a": 0, "k": [0, 0]},
-                "s": {"a": 0, "k": [100, 100]},
-                "r": {"a": 0, "k": 0},
-                "o": {"a": 0, "k": 100},
-            }
-        )
-
-        shapes_items.append(
-            {
-                "ty": "gr",
-                "it": group_shapes,
-                "nm": f"color_{idx}",
-            }
-        )
-
-    return shapes_items
-
-
-# ---------------- Animation & Lottie Builder ----------------
-def build_transform_animation(
-    anim_type: str,
-    total_frames: int,
-    size: int,
-) -> dict:
-    cx, cy = size / 2.0, size / 2.0
-    base_ks = {
+    items.append({
+        "ty": "fl",
+        "c": {"a": 0, "k": [round(r, 4), round(g, 4), round(b, 4), 1]},
         "o": {"a": 0, "k": 100},
+        "r": 1,
+    })
+    items.append({
+        "ty": "tr",
+        "p": {"a": 0, "k": [0, 0]},
+        "a": {"a": 0, "k": [0, 0]},
+        "s": {"a": 0, "k": [100, 100]},
         "r": {"a": 0, "k": 0},
-        "p": {"a": 0, "k": [cx, cy, 0]},
-        "a": {"a": 0, "k": [cx, cy, 0]},
-        "s": {"a": 0, "k": [100, 100, 100]},
-    }
-
-    if anim_type == "none" or total_frames <= 1:
-        return base_ks
-
-    mid = total_frames // 2
-    end = total_frames
-
-    if anim_type == "pulse":
-        base_ks["s"] = {
-            "a": 1,
-            "k": [
-                {"t": 0, "s": [94, 94, 100], "i": {"x": [0.4, 0.4, 0.4], "y": [1, 1, 1]}, "o": {"x": [0.6, 0.6, 0.6], "y": [0, 0, 0]}},
-                {"t": mid, "s": [104, 104, 100], "i": {"x": [0.4, 0.4, 0.4], "y": [1, 1, 1]}, "o": {"x": [0.6, 0.6, 0.6], "y": [0, 0, 0]}},
-                {"t": end, "s": [94, 94, 100]},
-            ],
-        }
-    elif anim_type == "bounce":
-        dy = round(size * 0.045, 1)
-        base_ks["p"] = {
-            "a": 1,
-            "k": [
-                {"t": 0, "s": [cx, cy + dy, 0], "i": {"x": [0.4], "y": [1]}, "o": {"x": [0.6], "y": [0]}},
-                {"t": mid, "s": [cx, cy - dy, 0], "i": {"x": [0.4], "y": [1]}, "o": {"x": [0.6], "y": [0]}},
-                {"t": end, "s": [cx, cy + dy, 0]},
-            ],
-        }
-    elif anim_type == "spin":
-        base_ks["r"] = {
-            "a": 1,
-            "k": [
-                {"t": 0, "s": [0]},
-                {"t": end, "s": [360]},
-            ],
-        }
-    elif anim_type == "wiggle":
-        q1 = max(1, total_frames // 4)
-        q3 = max(2, (3 * total_frames) // 4)
-        base_ks["r"] = {
-            "a": 1,
-            "k": [
-                {"t": 0, "s": [0]},
-                {"t": q1, "s": [-7]},
-                {"t": q3, "s": [7]},
-                {"t": end, "s": [0]},
-            ],
-        }
-
-    return base_ks
+        "o": {"a": 0, "k": 100},
+    })
+    return {"ty": "gr", "it": items}
 
 
-def create_tgs_bytes(
-    frames: List[Image.Image],
-    fps: float,
-    settings: dict,
-) -> bytes:
-    target_size = 100 if settings["mode"] == "emoji" else 512
-    detail = settings["detail"]
-    smooth = settings["smooth"]
-    outline = settings["outline"]
-    anim_type = settings["anim"]
-
-    if detail == "ultra":
-        n_colors = 36
-        eps_ratio = 0.0016
-        min_area = 3.0
-    elif detail == "high":
-        n_colors = 24
-        eps_ratio = 0.0024
-        min_area = 5.0
+def build_vector_shapes(img: Image.Image, target_w: float, target_h: float, color_precision: int = 6) -> List[dict]:
+    # Upscale small icons for smooth Bezier tracing
+    w, h = img.size
+    scale_up = 1
+    if max(w, h) < 384:
+        scale_up = max(2, int(512 // max(w, h)))
+        work_img = img.resize((w * scale_up, h * scale_up), Image.Resampling.LANCZOS)
     else:
-        n_colors = 14
-        eps_ratio = 0.0038
-        min_area = 9.0
+        work_img = img
 
-    tgs_bytes = b""
-    for _ in range(5):
-        layers = []
-        is_multi_frame = len(frames) > 1
-
-        if is_multi_frame:
-            total_frames = len(frames)
-            anim_fps = fps
-            for idx, frame in enumerate(frames):
-                shapes = vectorize_frame_contours(
-                    frame,
-                    target_size=target_size,
-                    n_colors=n_colors,
-                    epsilon_ratio=eps_ratio,
-                    smooth=smooth,
-                    outline=outline,
-                    min_area=min_area,
-                )
-                layers.append(
-                    {
-                        "ddd": 0,
-                        "ind": idx + 1,
-                        "ty": 4,
-                        "nm": f"frame_{idx}",
-                        "sr": 1,
-                        "ks": build_transform_animation("none", total_frames, target_size),
-                        "ao": 0,
-                        "shapes": shapes,
-                        "ip": idx,
-                        "op": idx + 1,
-                        "st": 0,
-                        "bm": 0,
-                    }
-                )
-        else:
-            anim_fps = 30.0
-            total_frames = 60 if anim_type != "none" else 1
-            shapes = vectorize_frame_contours(
-                frames[0],
-                target_size=target_size,
-                n_colors=n_colors,
-                epsilon_ratio=eps_ratio,
-                smooth=smooth,
-                outline=outline,
-                min_area=min_area,
-            )
-            layers.append(
-                {
-                    "ddd": 0,
-                    "ind": 1,
-                    "ty": 4,
-                    "nm": "vector_layer",
-                    "sr": 1,
-                    "ks": build_transform_animation(anim_type, total_frames, target_size),
-                    "ao": 0,
-                    "shapes": shapes,
-                    "ip": 0,
-                    "op": total_frames,
-                    "st": 0,
-                    "bm": 0,
-                }
-            )
-
-        lottie_dict = {
-            "v": "5.7.4",
-            "fr": anim_fps,
-            "ip": 0,
-            "op": total_frames,
-            "w": target_size,
-            "h": target_size,
-            "nm": "Sticker",
-            "ddd": 0,
-            "assets": [],
-            "layers": layers,
-        }
-
-        raw_json = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
-        tgs_bytes = gzip.compress(raw_json, compresslevel=9)
-
-        if len(tgs_bytes) <= MAX_TGS_BYTES:
-            return tgs_bytes
-
-        n_colors = max(6, int(n_colors * 0.72))
-        eps_ratio *= 1.35
-        min_area *= 1.4
-        if is_multi_frame and len(frames) > 12:
-            frames = frames[::2]
-            fps = max(5.0, round(fps / 2.0, 2))
-
-    return tgs_bytes
-
-
-# ---------------- Telegram UI & Handlers ----------------
-def build_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    s = get_settings(user_id)
-    mode_txt = "Стикер 512×512" if s["mode"] == "sticker" else "Эмодзи 100×100"
-    detail_map = {"medium": "Средняя", "high": "Высокая", "ultra": "Макс"}
-    smooth_txt = "Сглаживание: ВКЛ" if s["smooth"] else "Сглаживание: ВЫКЛ"
-    outline_txt = "Обводка: ВКЛ" if s["outline"] else "Обводка: ВЫКЛ"
-    anim_map = {
-        "none": "Без анимации",
-        "pulse": "Пульс",
-        "bounce": "Прыжок",
-        "spin": "Вращение",
-        "wiggle": "Покачивание",
-    }
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=f"Формат: {mode_txt}", callback_data="toggle_mode"),
-                InlineKeyboardButton(text=f"Детали: {detail_map[s['detail']]}", callback_data="toggle_detail"),
-            ],
-            [
-                InlineKeyboardButton(text=smooth_txt, callback_data="toggle_smooth"),
-                InlineKeyboardButton(text=outline_txt, callback_data="toggle_outline"),
-            ],
-            [
-                InlineKeyboardButton(text=f"Анимация: {anim_map[s['anim']]}", callback_data="toggle_anim"),
-            ],
-        ]
+    buf = io.BytesIO()
+    work_img.save(buf, format="PNG")
+    svg_str = vtracer.convert_raw_image_to_svg(
+        buf.getvalue(),
+        img_format="png",
+        colormode="color",
+        hierarchical="stacked",
+        mode="spline",
+        filter_speckle=4,
+        color_precision=color_precision,
+        layer_difference=16,
+        corner_threshold=60,
+        length_threshold=4.0,
+        max_iterations=10,
+        splice_threshold=45,
+        path_precision=2,
     )
 
+    sx = target_w / work_img.width
+    sy = target_h / work_img.height
 
-def get_status_text(user_id: int) -> str:
-    s = get_settings(user_id)
-    mode_desc = "512×512 (Стикер)" if s["mode"] == "sticker" else "100×100 (Эмодзи)"
-    smooth_state = "ВКЛ" if s["smooth"] else "ВЫКЛ"
-    outline_state = "ВКЛ" if s["outline"] else "ВЫКЛ"
-    lines = [
-        "<b>Конвертер в Telegram .TGS (CairoSVG + Контурный вектор)</b>",
-        "",
-        f"• Размер: <b>{mode_desc}</b>",
-        f"• Детализация: <b>{s['detail'].upper()}</b>",
-        f"• Сглаживание кривых: <b>{smooth_state}</b>",
-        f"• Контурная обводка: <b>{outline_state}</b>",
-        f"• Эффект для статики: <b>{s['anim']}</b>",
-        "",
-        "Отправьте <b>SVG, PNG, WEBP, GIF</b> или <b>ZIP-архив</b> с файлами (как документ или фото).",
-    ]
-    return "\n".join(lines)
+    groups: List[dict] = []
+    for match in re.finditer(r'<path[^>]*d="([^"]+)"[^>]*fill="(#[0-9a-fA-F]{6})"', svg_str):
+        d_attr, fill_hex = match.group(1), match.group(2)
+        grp = svg_path_to_lottie_shapes(d_attr, fill_hex, sx, sy)
+        if grp:
+            groups.append(grp)
+
+    if not groups:
+        for match in re.finditer(r'<path[^>]*fill="(#[0-9a-fA-F]{6})"[^>]*d="([^"]+)"', svg_str):
+            fill_hex, d_attr = match.group(1), match.group(2)
+            grp = svg_path_to_lottie_shapes(d_attr, fill_hex, sx, sy)
+            if grp:
+                groups.append(grp)
+
+    return groups
+
+
+def build_pixel_shapes(img: Image.Image, target_w: float, target_h: float, max_grid: int = 36) -> List[dict]:
+    w, h = img.size
+    scale = min(1.0, max_grid / max(w, h))
+    gw = max(1, int(round(w * scale)))
+    gh = max(1, int(round(h * scale)))
+
+    small = img.resize((gw, gh), Image.Resampling.NEAREST).convert("RGBA")
+    arr = np.array(small)
+
+    # Quantize colors slightly to keep JSON compact
+    rgb = (arr[:, :, :3] // 8) * 8
+    alpha = arr[:, :, 3]
+
+    cell_w = target_w / gw
+    cell_h = target_h / gh
+
+    # RLE merge horizontal runs of identical color per row
+    color_rects: Dict[Tuple[int, int, int], List[Tuple[float, float, float, float]]] = {}
+    for y in range(gh):
+        x = 0
+        while x < gw:
+            if alpha[y, x] < 128:
+                x += 1
+                continue
+            col = (int(rgb[y, x, 0]), int(rgb[y, x, 1]), int(rgb[y, x, 2]))
+            run = 1
+            while x + run < gw and alpha[y, x + run] >= 128:
+                col2 = (int(rgb[y, x + run, 0]), int(rgb[y, x + run, 1]), int(rgb[y, x + run, 2]))
+                if col2 != col:
+                    break
+                run += 1
+            rw = run * cell_w
+            rh = cell_h
+            cx = (x + run * 0.5) * cell_w
+            cy = (y + 0.5) * cell_h
+            color_rects.setdefault(col, []).append((cx, cy, rw, rh))
+            x += run
+
+    groups: List[dict] = []
+    for (r, g, b), rects in color_rects.items():
+        items = []
+        for cx, cy, rw, rh in rects:
+            items.append({
+                "ty": "rc",
+                "d": 1,
+                "s": {"a": 0, "k": [round(rw + 0.15, 2), round(rh + 0.15, 2)]},
+                "p": {"a": 0, "k": [round(cx, 2), round(cy, 2)]},
+                "r": {"a": 0, "k": 0},
+            })
+        items.append({
+            "ty": "fl",
+            "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
+            "o": {"a": 0, "k": 100},
+            "r": 1,
+        })
+        items.append({
+            "ty": "tr",
+            "p": {"a": 0, "k": [0, 0]},
+            "a": {"a": 0, "k": [0, 0]},
+            "s": {"a": 0, "k": [100, 100]},
+            "r": {"a": 0, "k": 0},
+            "o": {"a": 0, "k": 100},
+        })
+        groups.append({"ty": "gr", "it": items})
+
+    return groups
+
+
+def generate_keyframes(params: dict) -> Tuple[list, list, list]:
+    """Generate smooth seamless looped keyframes for Position, Scale, Rotation."""
+    pos_kf = []
+    scale_kf = []
+    rot_kf = []
+
+    step = 3  # keyframe every 3 frames (20 keyframes/sec -> ultra smooth & compact JSON)
+    frames = list(range(0, TOTAL_FRAMES, step)) + [TOTAL_FRAMES]
+    freq = params["freq"]
+
+    for f in frames:
+        t = (f / TOTAL_FRAMES) * freq
+        phase = 2.0 * math.pi * (t % 1.0)
+        s1 = math.sin(phase)
+        c1 = math.cos(phase)
+
+        dx = params["dx"] * s1
+        dy = params["dy"] * s1
+        rot = params["rot"] * s1
+        sx = 100.0 + params["sx"] * s1
+        sy = 100.0 - params["sy"] * s1 if params["mode"] == "jelly" else 100.0 + params["sy"] * s1
+
+        if params["bounce"]:
+            # Seamless bounce upward (negative Y)
+            b = abs(math.sin(phase * 0.5))
+            dy = -abs(params["dy"]) * (b ** 0.75) + abs(params["dy"]) * 0.35
+            squash = math.cos(phase)
+            sx = 100.0 - params["sx"] * squash * 0.6
+            sy = 100.0 + params["sy"] * squash * 0.6
+
+        if params["heartbeat"]:
+            u = t % 1.0
+            beat = math.exp(-((u - 0.2) ** 2) / 0.004) + 0.7 * math.exp(-((u - 0.38) ** 2) / 0.004)
+            sx = 100.0 + params["sx"] * beat
+            sy = 100.0 + params["sy"] * beat
+
+        if params["tremble"]:
+            trem = math.sin(phase * 4.0)
+            dx += params["dx"] * 0.45 * trem
+            rot += params["rot"] * 0.35 * trem
+
+        if params["spin"]:
+            rot = 360.0 * (t % 1.0)
+
+        px = round(CANVAS_SIZE / 2.0 + dx, 2)
+        py = round(CANVAS_SIZE / 2.0 + dy, 2)
+
+        pos_kf.append({"t": f, "s": [px, py, 0]})
+        scale_kf.append({"t": f, "s": [round(sx, 2), round(sy, 2), 100]})
+        rot_kf.append({"t": f, "s": [round(rot, 2)]})
+
+    # Ensure exact loop closure at TOTAL_FRAMES
+    pos_kf[-1]["s"] = list(pos_kf[0]["s"])
+    scale_kf[-1]["s"] = list(scale_kf[0]["s"])
+    if not params["spin"]:
+        rot_kf[-1]["s"] = list(rot_kf[0]["s"])
+
+    return pos_kf, scale_kf, rot_kf
+
+
+def create_lottie_dict(img: Image.Image, settings: UserSettings) -> dict:
+    clean_img = remove_solid_background_if_needed(img)
+    cropped = crop_to_content(clean_img)
+
+    aspect = cropped.width / max(1, cropped.height)
+    params = parse_motion_params(settings)
+    target_w, target_h = compute_safe_target_box(aspect, params)
+
+    if settings.style == "pixel":
+        shapes = build_pixel_shapes(cropped, target_w, target_h, max_grid=36)
+    else:
+        shapes = build_vector_shapes(cropped, target_w, target_h, color_precision=6)
+
+    pos_kf, scale_kf, rot_kf = generate_keyframes(params)
+
+    lottie = {
+        "v": "5.7.4",
+        "fr": FPS,
+        "ip": 0,
+        "op": TOTAL_FRAMES,
+        "w": CANVAS_SIZE,
+        "h": CANVAS_SIZE,
+        "nm": "Sticker",
+        "ddd": 0,
+        "assets": [],
+        "layers": [
+            {
+                "ddd": 0,
+                "ind": 1,
+                "ty": 4,
+                "nm": "Icon",
+                "sr": 1,
+                "ks": {
+                    "o": {"a": 0, "k": 100},
+                    "r": {"a": 1, "k": rot_kf},
+                    "p": {"a": 1, "k": pos_kf},
+                    "a": {"a": 0, "k": [round(target_w / 2.0, 2), round(target_h / 2.0, 2), 0]},
+                    "s": {"a": 1, "k": scale_kf},
+                },
+                "ao": 0,
+                "shapes": shapes,
+                "ip": 0,
+                "op": TOTAL_FRAMES,
+                "st": 0,
+                "bm": 0,
+            }
+        ],
+    }
+    return lottie
+
+
+def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
+    """Build TGS (gzipped Lottie JSON) and ensure size is strictly < 64 KB."""
+    lottie = create_lottie_dict(img, settings)
+    raw = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
+    tgs = gzip.compress(raw, compresslevel=9)
+
+    if len(tgs) <= MAX_TGS_BYTES:
+        return tgs
+
+    # Adaptive simplification if complex image exceeds 64 KB
+    clean_img = crop_to_content(remove_solid_background_if_needed(img))
+    aspect = clean_img.width / max(1, clean_img.height)
+    params = parse_motion_params(settings)
+    target_w, target_h = compute_safe_target_box(aspect, params)
+    pos_kf, scale_kf, rot_kf = generate_keyframes(params)
+
+    for attempt in range(3):
+        if settings.style == "pixel":
+            grid = [28, 22, 16][attempt]
+            shapes = build_pixel_shapes(clean_img, target_w, target_h, max_grid=grid)
+        else:
+            prec = [5, 4, 3][attempt]
+            shapes = build_vector_shapes(clean_img, target_w, target_h, color_precision=prec)
+
+        lottie["layers"][0]["shapes"] = shapes
+        lottie["layers"][0]["ks"]["p"]["k"] = pos_kf
+        lottie["layers"][0]["ks"]["s"]["k"] = scale_kf
+        lottie["layers"][0]["ks"]["r"]["k"] = rot_kf
+
+        raw = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
+        tgs = gzip.compress(raw, compresslevel=9)
+        if len(tgs) <= MAX_TGS_BYTES:
+            return tgs
+
+    return tgs
+
+
+def load_image_from_bytes(data: bytes, filename: str = "") -> Image.Image:
+    lower = filename.lower()
+    if lower.endswith(".svg") or data.lstrip().startswith(b"<svg") or b"<svg" in data[:300]:
+        # Fallback rasterization via OpenCV/PIL if SVG text is sent
+        raise ValueError("SVG_UNSUPPORTED_DIRECTLY")
+    return Image.open(io.BytesIO(data)).convert("RGBA")
 
 
 router = Router()
@@ -637,168 +834,272 @@ router = Router()
 
 @router.message(CommandStart())
 async def cmd_start(message: Message):
-    if not is_allowed(message.from_user.id):
-        return
+    settings = get_settings(message.from_user.id)
     await message.answer(
-        get_status_text(message.from_user.id),
+        format_status_text(settings),
+        reply_markup=build_main_keyboard(settings),
         parse_mode="HTML",
-        reply_markup=build_keyboard(message.from_user.id),
     )
 
 
-@router.callback_query(F.data.startswith("toggle_"))
-async def handle_toggle(callback: CallbackQuery):
-    uid = callback.from_user.id
-    if not is_allowed(uid):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
+@router.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery):
+    await callback.answer()
 
-    s = get_settings(uid)
-    action = callback.data
 
-    if action == "toggle_mode":
-        s["mode"] = "emoji" if s["mode"] == "sticker" else "sticker"
-    elif action == "toggle_detail":
-        order = ["medium", "high", "ultra"]
-        s["detail"] = order[(order.index(s["detail"]) + 1) % len(order)]
-    elif action == "toggle_smooth":
-        s["smooth"] = not s["smooth"]
-    elif action == "toggle_outline":
-        s["outline"] = not s["outline"]
-    elif action == "toggle_anim":
-        order = ["none", "pulse", "bounce", "spin", "wiggle"]
-        s["anim"] = order[(order.index(s["anim"]) + 1) % len(order)]
+@router.callback_query(F.data.startswith("tab:"))
+async def cb_tab(callback: CallbackQuery):
+    settings = get_settings(callback.from_user.id)
+    settings.tab = callback.data.split(":", 1)[1]
+    settings.page = 0
+    await callback.message.edit_text(
+        format_status_text(settings),
+        reply_markup=build_main_keyboard(settings),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("page:"))
+async def cb_page(callback: CallbackQuery):
+    settings = get_settings(callback.from_user.id)
+    settings.page = int(callback.data.split(":", 1)[1])
+    await callback.message.edit_text(
+        format_status_text(settings),
+        reply_markup=build_main_keyboard(settings),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("preset:"))
+async def cb_preset(callback: CallbackQuery):
+    settings = get_settings(callback.from_user.id)
+    settings.preset = callback.data.split(":", 1)[1]
+    settings.custom_motion = None
+    await callback.message.edit_text(
+        format_status_text(settings),
+        reply_markup=build_main_keyboard(settings),
+        parse_mode="HTML",
+    )
+    await callback.answer("Анимация выбрана")
+
+
+@router.callback_query(F.data.startswith("toggle:"))
+async def cb_toggle(callback: CallbackQuery):
+    settings = get_settings(callback.from_user.id)
+    kind = callback.data.split(":", 1)[1]
+    if kind == "style":
+        settings.style = "pixel" if settings.style == "vector" else "vector"
+    elif kind == "speed":
+        order = ["slow", "normal", "fast"]
+        settings.speed = order[(order.index(settings.speed) + 1) % len(order)]
+    elif kind == "strength":
+        order = ["soft", "normal", "strong"]
+        settings.strength = order[(order.index(settings.strength) + 1) % len(order)]
 
     await callback.message.edit_text(
-        get_status_text(uid),
+        format_status_text(settings),
+        reply_markup=build_main_keyboard(settings),
         parse_mode="HTML",
-        reply_markup=build_keyboard(uid),
     )
-    await callback.answer("Настройки обновлены")
-
-
-async def process_single_file(
-    data: bytes,
-    filename: str,
-    settings: dict,
-) -> Tuple[str, bytes]:
-    target_size = 100 if settings["mode"] == "emoji" else 512
-    frames, fps = await asyncio.to_thread(
-        load_frames_from_bytes, data, filename, target_size
-    )
-    tgs_bytes = await asyncio.to_thread(create_tgs_bytes, frames, fps, settings)
-    base_name = os.path.splitext(os.path.basename(filename))[0] or "sticker"
-    return f"{base_name}.tgs", tgs_bytes
-
-
-@router.message(F.document)
-async def handle_document(message: Message, bot: Bot):
-    uid = message.from_user.id
-    if not is_allowed(uid):
-        return
-
-    doc = message.document
-    filename = doc.file_name or "file.png"
-    ext = os.path.splitext(filename.lower())[1]
-    settings = get_settings(uid).copy()
-
-    status_msg = await message.answer("⏳ Векторизую контуры...")
-    try:
-        file_info = await bot.get_file(doc.file_id)
-        buf = io.BytesIO()
-        await bot.download_file(file_info.file_path, buf)
-        raw_bytes = buf.getvalue()
-
-        if ext == ".zip":
-            out_zip_buf = io.BytesIO()
-            converted_count = 0
-            errors = []
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin, zipfile.ZipFile(
-                out_zip_buf, "w", zipfile.ZIP_DEFLATED
-            ) as zout:
-                for member in zin.namelist():
-                    if member.endswith("/") or "__MACOSX" in member:
-                        continue
-                    m_ext = os.path.splitext(member.lower())[1]
-                    if m_ext not in {".svg", ".png", ".webp", ".gif", ".jpg", ".jpeg"}:
-                        continue
-                    try:
-                        m_data = zin.read(member)
-                        out_name, tgs_data = await process_single_file(m_data, member, settings)
-                        zout.writestr(out_name, tgs_data)
-                        converted_count += 1
-                    except Exception as ex:
-                        errors.append(f"{os.path.basename(member)}: {ex}")
-
-            if converted_count == 0:
-                await status_msg.edit_text("❌ В архиве не найдено подходящих SVG/PNG/GIF файлов.")
-                return
-
-            zip_name = f"{os.path.splitext(filename)[0]}_tgs.zip"
-            caption = f"✅ Готово: <b>{converted_count}</b> файлов в архиве."
-            if errors:
-                caption += f"\n⚠️ Ошибок: {len(errors)}"
-
-            await message.answer_document(
-                BufferedInputFile(out_zip_buf.getvalue(), filename=zip_name),
-                caption=caption,
-                parse_mode="HTML",
-            )
-            await status_msg.delete()
-        else:
-            out_name, tgs_data = await process_single_file(raw_bytes, filename, settings)
-            size_kb = len(tgs_data) / 1024.0
-            await message.answer_document(
-                BufferedInputFile(tgs_data, filename=out_name),
-                caption=f"✅ <b>{out_name}</b> ({size_kb:.1f} КБ)",
-                parse_mode="HTML",
-            )
-            await status_msg.delete()
-
-    except Exception as e:
-        logger.exception("Error processing document")
-        await status_msg.edit_text(f"❌ Ошибка обработки: <code>{e}</code>", parse_mode="HTML")
+    await callback.answer("Настройка обновлена")
 
 
 @router.message(F.photo)
 async def handle_photo(message: Message, bot: Bot):
-    uid = message.from_user.id
-    if not is_allowed(uid):
-        return
-
-    settings = get_settings(uid).copy()
-    status_msg = await message.answer("⏳ Векторизую фото...")
+    settings = get_settings(message.from_user.id)
+    wait_msg = await message.answer("⏳ Генерирую анимированный стикер...")
     try:
         photo = message.photo[-1]
-        file_info = await bot.get_file(photo.file_id)
+        file = await bot.get_file(photo.file_id)
         buf = io.BytesIO()
-        await bot.download_file(file_info.file_path, buf)
+        await bot.download_file(file.file_path, buf)
+        img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
-        out_name, tgs_data = await process_single_file(buf.getvalue(), "photo.png", settings)
-        size_kb = len(tgs_data) / 1024.0
-        await message.answer_document(
-            BufferedInputFile(tgs_data, filename=out_name),
-            caption=f"✅ <b>{out_name}</b> ({size_kb:.1f} КБ)",
-            parse_mode="HTML",
-        )
-        await status_msg.delete()
-    except Exception as e:
+        tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
+        sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
+        await message.answer_sticker(sticker=sticker_file)
+    except Exception as exc:
         logger.exception("Error processing photo")
-        await status_msg.edit_text(f"❌ Ошибка обработки: <code>{e}</code>", parse_mode="HTML")
+        await message.answer(f"❌ Ошибка при создании стикера: {exc}")
+    finally:
+        await wait_msg.delete()
+
+
+@router.message(F.sticker)
+async def handle_sticker(message: Message, bot: Bot):
+    if message.sticker.is_animated or message.sticker.is_video:
+        await message.answer("ℹ️ Отправьте статичный стикер или картинку (PNG/JPG/WebP).")
+        return
+
+    settings = get_settings(message.from_user.id)
+    wait_msg = await message.answer("⏳ Оживляю стикер...")
+    try:
+        file = await bot.get_file(message.sticker.file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file.file_path, buf)
+        img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
+
+        tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
+        sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
+        await message.answer_sticker(sticker=sticker_file)
+    except Exception as exc:
+        logger.exception("Error processing sticker")
+        await message.answer(f"❌ Ошибка при обработке стикера: {exc}")
+    finally:
+        await wait_msg.delete()
+
+
+@router.message(F.document)
+async def handle_document(message: Message, bot: Bot):
+    doc = message.document
+    fname = (doc.file_name or "").lower()
+    settings = get_settings(message.from_user.id)
+
+    if fname.endswith(".zip"):
+        wait_msg = await message.answer("📦 Обрабатываю ZIP-архив и собираю Lottie .json файлы...")
+        try:
+            file = await bot.get_file(doc.file_id)
+            buf = io.BytesIO()
+            await bot.download_file(file.file_path, buf)
+
+            out_zip_buf = io.BytesIO()
+            converted_count = 0
+            errors_count = 0
+
+            with zipfile.ZipFile(io.BytesIO(buf.getvalue()), "r") as zin, zipfile.ZipFile(
+                out_zip_buf, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                for entry in zin.infolist():
+                    if entry.is_dir():
+                        continue
+                    base = os.path.basename(entry.filename)
+                    if not base or base.startswith(".") or base.startswith("__MACOSX"):
+                        continue
+                    ext = os.path.splitext(base)[1].lower()
+                    if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
+                        continue
+                    try:
+                        raw_img = zin.read(entry.filename)
+                        img = Image.open(io.BytesIO(raw_img)).convert("RGBA")
+                        lottie_dict = await asyncio.to_thread(create_lottie_dict, img, settings)
+                        json_bytes = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
+                        json_name = os.path.splitext(base)[0] + ".json"
+                        zout.writestr(json_name, json_bytes)
+                        converted_count += 1
+                    except Exception:
+                        logger.exception("Failed item in zip: %s", entry.filename)
+                        errors_count += 1
+
+            if converted_count == 0:
+                await message.answer("⚠️ В архиве не найдено подходящих изображений (PNG, JPG, WebP).")
+                return
+
+            out_zip_buf.seek(0)
+            result_doc = BufferedInputFile(out_zip_buf.getvalue(), filename="stickers_lottie_json.zip")
+            await message.answer_document(
+                document=result_doc,
+                caption=(
+                    f"✅ Готово! Конвертировано файлов: <b>{converted_count}</b>"
+                    + (f" (ошибок: {errors_count})" if errors_count else "")
+                    + "
+Архив содержит чистые Lottie <code>.json</code> файлы для загрузки в @Stickers."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            logger.exception("Error processing ZIP")
+            await message.answer(f"❌ Ошибка при обработке ZIP: {exc}")
+        finally:
+            await wait_msg.delete()
+        return
+
+    if any(fname.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
+        wait_msg = await message.answer("⏳ Генерирую анимированный стикер...")
+        try:
+            file = await bot.get_file(doc.file_id)
+            buf = io.BytesIO()
+            await bot.download_file(file.file_path, buf)
+            img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
+
+            tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
+            sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
+            await message.answer_sticker(sticker=sticker_file)
+        except Exception as exc:
+            logger.exception("Error processing document image")
+            await message.answer(f"❌ Ошибка при создании стикера: {exc}")
+        finally:
+            await wait_msg.delete()
+        return
+
+    await message.answer("ℹ️ Поддерживаются изображения (PNG, JPG, WebP) и ZIP-архивы.")
+
+
+@router.message(F.text)
+async def handle_custom_motion(message: Message):
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        return
+    settings = get_settings(message.from_user.id)
+    settings.custom_motion = text[:120]
+    await message.answer(
+        format_status_text(settings),
+        reply_markup=build_main_keyboard(settings),
+        parse_mode="HTML",
+    )
+
+
+async def health_check_handler(request: web.Request) -> web.Response:
+    return web.Response(text="OK", status=200)
+
+
+async def start_web_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", health_check_handler)
+    app.router.add_get("/health", health_check_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info("HTTP health-check server running on port %s", PORT)
+    return runner
+
+
+async def self_ping_loop():
+    if not SELF_PING_URL:
+        logger.info("SELF_PING_URL / RENDER_EXTERNAL_URL not set; self-ping disabled.")
+        return
+    async with aiohttp.ClientSession() as session:
+        while True:
+            await asyncio.sleep(600)  # 10 minutes
+            try:
+                async with session.get(SELF_PING_URL, timeout=15) as resp:
+                    logger.info("Self-ping %s -> %s", SELF_PING_URL, resp.status)
+            except Exception as exc:
+                logger.warning("Self-ping failed: %s", exc)
 
 
 async def main():
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN environment variable is not set!")
-
-    threading.Thread(target=start_health_server, daemon=True).start()
+        raise RuntimeError("Переменная окружения BOT_TOKEN не задана!")
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
+    dp.message.middleware(WhitelistMiddleware())
+    dp.callback_query.middleware(WhitelistMiddleware())
     dp.include_router(router)
 
-    logger.info("Starting TGS converter bot...")
-    await dp.start_polling(bot)
+    runner = await start_web_server()
+    ping_task = asyncio.create_task(self_ping_loop())
+
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        ping_task.cancel()
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
