@@ -1,17 +1,14 @@
 import os
-import re
 import io
 import math
 import gzip
 import json
-import time
 import asyncio
 import logging
 import zipfile
 import threading
-import xml.etree.ElementTree as ET
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Dict
 
 import numpy as np
 import cv2
@@ -96,6 +93,21 @@ def render_svg_to_pil(svg_bytes: bytes, target_size: int = 512) -> Image.Image:
     return img
 
 
+def fit_to_square(img: Image.Image, target_size: int) -> Image.Image:
+    w, h = img.size
+    if w == target_size and h == target_size:
+        return img
+    scale = min(target_size / max(1, w), target_size / max(1, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
+    ox = (target_size - nw) // 2
+    oy = (target_size - nh) // 2
+    canvas.paste(resized, (ox, oy))
+    return canvas
+
+
 def load_frames_from_bytes(
     data: bytes,
     filename: str,
@@ -133,32 +145,12 @@ def load_frames_from_bytes(
         return [rgba], 30.0
 
 
-def fit_to_square(img: Image.Image, target_size: int) -> Image.Image:
-    w, h = img.size
-    if w == target_size and h == target_size:
-        return img
-    scale = min(target_size / max(1, w), target_size / max(1, h))
-    nw = max(1, int(round(w * scale)))
-    nh = max(1, int(round(h * scale)))
-    # Use LANCZOS for smooth anti-aliased high-res scaling
-    resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
-    ox = (target_size - nw) // 2
-    oy = (target_size - nh) // 2
-    canvas.paste(resized, (ox, oy))
-    return canvas
-
-
 # ---------------- High-Precision Vector Contour Engine ----------------
 def quantize_rgba(
     rgba: np.ndarray,
     n_colors: int = 24,
     alpha_threshold: int = 32,
 ) -> Tuple[np.ndarray, List[Tuple[int, int, int, int]]]:
-    """
-    Quantize RGB on non-transparent pixels while keeping crisp alpha mask,
-    eliminating chromatic aberration / halo artifacts along anti-aliased edges.
-    """
     h, w, _ = rgba.shape
     alpha = rgba[:, :, 3]
     opaque_mask = alpha >= alpha_threshold
@@ -167,8 +159,6 @@ def quantize_rgba(
         return np.full((h, w), -1, dtype=np.int32), []
 
     rgb = rgba[:, :, :3].copy()
-    # Un-premultiply or clean edge colors by snapping semi-transparent pixels
-    # to nearest fully opaque pixel color to prevent dark/colored fringe artifacts
     strong_mask = alpha >= 180
     if np.any(strong_mask) and np.any(opaque_mask & ~strong_mask):
         _, nearest_idx = cv2.distanceTransformWithLabels(
@@ -178,7 +168,6 @@ def quantize_rgba(
             labelType=cv2.DIST_LABEL_PIXEL,
         )
         ys, xs = np.where(strong_mask)
-        # nearest_idx is 1-based index into foreground (strong_mask) pixels
         edge_y, edge_x = np.where(opaque_mask & ~strong_mask)
         lbl = nearest_idx[edge_y, edge_x] - 1
         lbl = np.clip(lbl, 0, len(ys) - 1)
@@ -190,13 +179,12 @@ def quantize_rgba(
     if len(unique_colors) <= n_colors:
         palette_rgb = unique_colors.astype(np.uint8)
     else:
-        # K-means clustering in LAB space for perceptually accurate colors
         lab_pixels = cv2.cvtColor(
             valid_pixels.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB
         ).reshape(-1, 3).astype(np.float32)
 
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5)
-        _, labels_k, centers_lab = cv2.kmeans(
+        _, _, centers_lab = cv2.kmeans(
             lab_pixels,
             n_colors,
             None,
@@ -207,20 +195,18 @@ def quantize_rgba(
         centers_lab_u8 = np.clip(centers_lab, 0, 255).astype(np.uint8).reshape(-1, 1, 3)
         palette_rgb = cv2.cvtColor(centers_lab_u8, cv2.COLOR_LAB2RGB).reshape(-1, 3)
 
-        # Snap palette colors to closest actual dominant colors from the image
-        # to keep exact brand/SVG hex colors without muddy averaging
         for i in range(len(palette_rgb)):
-            dists = np.sum((unique_colors.astype(np.int32) - palette_rgb[i].astype(np.int32)) ** 2, axis=1)
-            # Consider colors within small radius and pick most frequent
+            dists = np.sum(
+                (unique_colors.astype(np.int32) - palette_rgb[i].astype(np.int32)) ** 2,
+                axis=1,
+            )
             close = np.where(dists <= 450)[0]
             if len(close) > 0:
                 best = close[np.argmax(counts[close])]
                 palette_rgb[i] = unique_colors[best]
 
-    # Map every opaque pixel to nearest palette color
     label_map = np.full((h, w), -1, dtype=np.int32)
     opaque_rgb = rgb[opaque_mask].astype(np.int32)
-    # Chunked distance calculation to save RAM
     assigned = np.zeros(len(opaque_rgb), dtype=np.int32)
     chunk_size = 50000
     pal_i32 = palette_rgb.astype(np.int32)
@@ -232,7 +218,6 @@ def quantize_rgba(
 
     label_map[opaque_mask] = assigned
 
-    # Compute representative alpha per palette color
     palette_rgba: List[Tuple[int, int, int, int]] = []
     for idx in range(len(palette_rgb)):
         mask_i = label_map == idx
@@ -247,7 +232,6 @@ def quantize_rgba(
 
 
 def chaikin_smooth(pts: np.ndarray, iterations: int = 1) -> np.ndarray:
-    """Subdivide polygon corners for smooth organic curves without pixel staircasing."""
     res = pts.astype(np.float32)
     for _ in range(iterations):
         if len(res) < 3:
@@ -263,14 +247,12 @@ def chaikin_smooth(pts: np.ndarray, iterations: int = 1) -> np.ndarray:
 
 
 def points_to_lottie_bezier(pts: np.ndarray, smooth: bool = True) -> dict:
-    """Convert 2D contour points into a closed Lottie shape path ('sh')."""
     n = len(pts)
     vertices = [[round(float(x), 2), round(float(y), 2)] for x, y in pts]
     if not smooth or n < 3:
         zeros = [[0, 0] for _ in range(n)]
         return {"c": True, "v": vertices, "i": zeros, "o": zeros}
 
-    # Catmull-Rom style tangent handles for smooth Bezier splines
     in_tangents = []
     out_tangents = []
     tension = 0.22
@@ -279,7 +261,6 @@ def points_to_lottie_bezier(pts: np.ndarray, smooth: bool = True) -> dict:
         p_curr = pts[idx]
         p_next = pts[(idx + 1) % n]
 
-        # Keep sharp corners if angle is acute (< 75 deg)
         v1 = p_prev - p_curr
         v2 = p_next - p_curr
         len1 = np.linalg.norm(v1)
@@ -316,18 +297,11 @@ def vectorize_frame_contours(
     outline: bool = False,
     min_area: float = 4.0,
 ) -> List[dict]:
-    """
-    Convert an RGBA frame into clean, layered Lottie vector groups
-    using OpenCV contour extraction with hierarchy (proper holes via Even-Odd fill rule).
-    """
     rgba = np.array(img, dtype=np.uint8)
     label_map, palette = quantize_rgba(rgba, n_colors=n_colors)
     if not palette:
         return []
 
-    # Sort colors from largest area (background/base shapes) to smallest (foreground details)
-    # Slightly dilate larger background layers by 1px so adjacent vector shapes overlap seamlessly
-    # without thin subpixel anti-aliasing gaps between colors!
     color_areas = []
     for idx in range(len(palette)):
         area = int(np.sum(label_map == idx))
@@ -342,7 +316,6 @@ def vectorize_frame_contours(
         r, g, b, a = palette[idx]
         mask = (label_map == idx).astype(np.uint8) * 255
 
-        # Overlap base layers slightly under upper layers to prevent hairline gaps
         if rank < len(color_areas) - 1:
             mask = cv2.dilate(mask, kernel_overlap, iterations=1)
 
@@ -353,7 +326,7 @@ def vectorize_frame_contours(
             continue
 
         group_shapes = []
-        for c_idx, cnt in enumerate(contours):
+        for cnt in contours:
             c_area = cv2.contourArea(cnt)
             if c_area < min_area:
                 continue
@@ -366,7 +339,6 @@ def vectorize_frame_contours(
 
             if smooth and len(approx) >= 4:
                 approx = chaikin_smooth(approx, iterations=1)
-                # Simplify tiny redundant points after subdivision
                 approx = cv2.approxPolyDP(
                     approx.reshape(-1, 1, 2).astype(np.float32), 0.35, True
                 ).reshape(-1, 2)
@@ -386,7 +358,6 @@ def vectorize_frame_contours(
         if not group_shapes:
             continue
 
-        # Merge paths into single group with Even-Odd fill rule (r: 2) so holes render natively
         group_shapes.append(
             {
                 "ty": "fl",
@@ -513,13 +484,13 @@ def create_tgs_bytes(
         n_colors = 24
         eps_ratio = 0.0024
         min_area = 5.0
-    else:  # medium
+    else:
         n_colors = 14
         eps_ratio = 0.0038
         min_area = 9.0
 
-    # Adaptive quality reduction loop to guarantee < 64 KB Telegram TGS limit
-    for attempt in range(5):
+    tgs_bytes = b""
+    for _ in range(5):
         layers = []
         is_multi_frame = len(frames) > 1
 
@@ -600,7 +571,6 @@ def create_tgs_bytes(
         if len(tgs_bytes) <= MAX_TGS_BYTES:
             return tgs_bytes
 
-        # Compress parameters if over 64 KB
         n_colors = max(6, int(n_colors * 0.72))
         eps_ratio *= 1.35
         min_area *= 1.4
@@ -646,23 +616,20 @@ def build_keyboard(user_id: int) -> InlineKeyboardMarkup:
 def get_status_text(user_id: int) -> str:
     s = get_settings(user_id)
     mode_desc = "512×512 (Стикер)" if s["mode"] == "sticker" else "100×100 (Эмодзи)"
-    return (
-        "<b>Конвертер в Telegram .TGS (CairoSVG + Контурный вектор)</b>
-
-"
-        f"• Размер: <b>{mode_desc}</b>
-"
-        f"• Детализация: <b>{s['detail'].upper()}</b>
-"
-        f"• Сглаживание кривых: <b>{'ВКЛ' if s['smooth'] else 'ВЫКЛ'}</b>
-"
-        f"• Контурная обводка: <b>{'ВКЛ' if s['outline'] else 'ВЫКЛ'}</b>
-"
-        f"• Эффект для статики: <b>{s['anim']}</b>
-
-"
-        "Отправьте <b>SVG, PNG, WEBP, GIF</b> или <b>ZIP-архив</b> с файлами (как документ или фото)."
-    )
+    smooth_state = "ВКЛ" if s["smooth"] else "ВЫКЛ"
+    outline_state = "ВКЛ" if s["outline"] else "ВЫКЛ"
+    lines = [
+        "<b>Конвертер в Telegram .TGS (CairoSVG + Контурный вектор)</b>",
+        "",
+        f"• Размер: <b>{mode_desc}</b>",
+        f"• Детализация: <b>{s['detail'].upper()}</b>",
+        f"• Сглаживание кривых: <b>{smooth_state}</b>",
+        f"• Контурная обводка: <b>{outline_state}</b>",
+        f"• Эффект для статики: <b>{s['anim']}</b>",
+        "",
+        "Отправьте <b>SVG, PNG, WEBP, GIF</b> или <b>ZIP-архив</b> с файлами (как документ или фото).",
+    ]
+    return "\n".join(lines)
 
 
 router = Router()
@@ -770,8 +737,7 @@ async def handle_document(message: Message, bot: Bot):
             zip_name = f"{os.path.splitext(filename)[0]}_tgs.zip"
             caption = f"✅ Готово: <b>{converted_count}</b> файлов в архиве."
             if errors:
-                caption += f"
-⚠️ Ошибок: {len(errors)}"
+                caption += f"\n⚠️ Ошибок: {len(errors)}"
 
             await message.answer_document(
                 BufferedInputFile(out_zip_buf.getvalue(), filename=zip_name),
