@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -48,12 +48,12 @@ CANVAS_SIZE = 512
 FPS = 60
 DURATION_SEC = 2.5
 TOTAL_FRAMES = int(FPS * DURATION_SEC)  # 150 frames
-MAX_TGS_BYTES = 63 * 1024  # Safe margin under 64 KB
+MAX_TGS_BYTES = 63 * 1024  # Strictly under 64 KB
 
 
 @dataclass
 class UserSettings:
-    tab: str = "emotions"  # "emotions" or "regular"
+    category: str = "emotions"  # "emotions", "basic", "physics", "reactions"
     page: int = 0
     preset: str = "joy"
     custom_motion: Optional[str] = None
@@ -71,33 +71,99 @@ def get_settings(user_id: int) -> UserSettings:
     return USER_SETTINGS[user_id]
 
 
-EMOTION_PRESETS = [
-    ("joy", "😊 Радость / Прыжок"),
-    ("love", "😍 Влюблённость"),
-    ("laugh", "😂 Смех / Дрожь"),
-    ("nod", "🙂 Кивок «Да»"),
-    ("shake_no", "🙅 Отрицание «Нет»"),
-    ("anger", "😡 Злость / Вибрация"),
-    ("sad", "😢 Грусть / Вздох"),
-    ("shock", "😱 Шок"),
-    ("shy", "😳 Смущение"),
-    ("cool", "😎 Крутость / Кач"),
+# 70 animations across 4 categories (20 + 20 + 15 + 15 = 70)
+CATEGORIES = [
+    ("emotions", "😊 Эмоции (20)"),
+    ("basic", "📦 Обычные (20)"),
+    ("physics", "⚡ Динамика (15)"),
+    ("reactions", "🎭 Реакции (15)"),
 ]
 
-REGULAR_PRESETS = [
-    ("levitate", "🛸 Левитация"),
-    ("pulse", "💓 Пульсация"),
-    ("pendulum", "🕰 Маятник"),
-    ("bounce", "🏀 Отскок"),
-    ("jelly", "🍮 Желе"),
-    ("spin", "🔄 Вращение 360°"),
-    ("bell", "🔔 Уведомление"),
-    ("sway_x", "↔️ Сдвиг влево-вправо"),
-    ("sway_y", "↕️ Сдвиг вверх-вниз"),
-    ("tilt_pop", "✨ Акцент с наклоном"),
-]
+PRESETS_BY_CAT: Dict[str, List[Tuple[str, str]]] = {
+    "emotions": [
+        ("joy", "😊 Радость"),
+        ("love", "😍 Влюблённость"),
+        ("laugh", "😂 Смех"),
+        ("nod", "🙂 Кивок Да"),
+        ("shake_no", "🙅 Нет-нет"),
+        ("anger", "😡 Злость"),
+        ("sad", "😢 Грусть"),
+        ("shock", "😱 Шок"),
+        ("shy", "😳 Смущение"),
+        ("cool", "😎 Крутость"),
+        ("cry_sob", "😭 Рыдание"),
+        ("wink", "😉 Подмигивание"),
+        ("yawn", "🥱 Зевок"),
+        ("dizzy", "😵 Головокружение"),
+        ("party", "🥳 Праздник"),
+        ("evil", "😈 Коварство"),
+        ("freeze", "🥶 Озноб"),
+        ("hot", "🥵 Жара"),
+        ("think", "🤔 Раздумье"),
+        ("plead", "🥺 Умиление"),
+    ],
+    "basic": [
+        ("levitate", "🛸 Левитация"),
+        ("pulse", "💓 Пульсация"),
+        ("pendulum", "🕰 Маятник"),
+        ("bounce", "🏀 Отскок"),
+        ("jelly", "🍮 Желе"),
+        ("spin", "🔄 Вращение 360°"),
+        ("bell", "🔔 Звонок"),
+        ("sway_x", "↔️ Влево-вправо"),
+        ("sway_y", "↕️ Вверх-вниз"),
+        ("tilt_pop", "✨ Наклон-поп"),
+        ("breathe", "🌬 Дыхание"),
+        ("wobble", "〰️ Покачивание"),
+        ("float_diag", "↗️ Диагональ"),
+        ("rock_boat", "⛵ Лодочка"),
+        ("tick_tock", "⏱ Тик-так"),
+        ("zoom_in_out", "🔍 Зум"),
+        ("stretch_h", "↔️ Растяжка шир."),
+        ("stretch_v", "↕️ Растяжка выс."),
+        ("orbit_small", "🪐 Орбита"),
+        ("gentle_wave", "🌊 Волна"),
+    ],
+    "physics": [
+        ("spring_up", "🦘 Пружина вверх"),
+        ("spring_side", "🪀 Пружина вбок"),
+        ("recoil", "💥 Отдача"),
+        ("vibrate_fast", "📳 Вибрация"),
+        ("quiver", "⚡ Мелкая дрожь"),
+        ("squash_drop", "💧 Капля"),
+        ("rubber_band", "🎗 Резинка"),
+        ("flip_swing", "🔄 Размах"),
+        ("earthquake", "🌋 Землетрясение"),
+        ("piston", "⚙️ Поршень"),
+        ("trampoline", "🤸 Батут"),
+        ("gyro", "🧭 Гироскоп"),
+        ("slingshot", "🏹 Рогатка"),
+        ("hammer", "🔨 Удар сверху"),
+        ("kick_right", "👟 Пинок вбок"),
+    ],
+    "reactions": [
+        ("applause", "👏 Аплодисменты"),
+        ("alert", "🚨 Тревога"),
+        ("cheer", "🙌 Ура!"),
+        ("panic", "😱 Паника"),
+        ("hypno", "🌀 Гипноз"),
+        ("sneak", "👀 Выглядывание"),
+        ("bow", "🙇 Поклон"),
+        ("salute", "🫡 Салют"),
+        ("dance_groove", "💃 Танец грув"),
+        ("dance_hop", "🕺 Танец прыг"),
+        ("drunk_sway", "🥴 Пьяный кач"),
+        ("hiccup", "🤭 Икота"),
+        ("sneeze", "🤧 Чих"),
+        ("heartbeat_fast", "💗 Частый пульс"),
+        ("celebrate_pop", "🎉 Салют-поп"),
+    ],
+}
 
-ALL_PRESET_NAMES = dict(EMOTION_PRESETS + REGULAR_PRESETS)
+ALL_PRESET_NAMES: Dict[str, str] = {}
+for _cat_items in PRESETS_BY_CAT.values():
+    for _k, _v in _cat_items:
+        ALL_PRESET_NAMES[_k] = _v
 
 
 class WhitelistMiddleware(BaseMiddleware):
@@ -113,20 +179,25 @@ class WhitelistMiddleware(BaseMiddleware):
 
 
 def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
-    presets = EMOTION_PRESETS if settings.tab == "emotions" else REGULAR_PRESETS
-    per_page = 5
+    presets = PRESETS_BY_CAT.get(settings.category, PRESETS_BY_CAT["emotions"])
+    per_page = 6
+    total_pages = max(1, math.ceil(len(presets) / per_page))
+    settings.page = max(0, min(settings.page, total_pages - 1))
+
     start = settings.page * per_page
     page_items = presets[start : start + per_page]
 
     rows: List[List[InlineKeyboardButton]] = []
 
-    em_label = "✅ 😊 Эмоции" if settings.tab == "emotions" else "😊 Эмоции"
-    reg_label = "✅ 📦 Обычные" if settings.tab == "regular" else "📦 Обычные"
-    rows.append([
-        InlineKeyboardButton(text=em_label, callback_data="tab:emotions"),
-        InlineKeyboardButton(text=reg_label, callback_data="tab:regular"),
-    ])
+    # 2x2 Category Tabs
+    cat_buttons = []
+    for cat_key, cat_title in CATEGORIES:
+        label = f"✅ {cat_title}" if settings.category == cat_key else cat_title
+        cat_buttons.append(InlineKeyboardButton(text=label, callback_data=f"cat:{cat_key}"))
+    rows.append(cat_buttons[:2])
+    rows.append(cat_buttons[2:])
 
+    # Presets grid (2 columns x 3 rows = 6 per page)
     row_buf: List[InlineKeyboardButton] = []
     for key, title in page_items:
         active = (settings.custom_motion is None and settings.preset == key)
@@ -138,7 +209,7 @@ def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
     if row_buf:
         rows.append(row_buf)
 
-    total_pages = max(1, math.ceil(len(presets) / per_page))
+    # Pagination
     prev_page = (settings.page - 1) % total_pages
     next_page = (settings.page + 1) % total_pages
     rows.append([
@@ -147,6 +218,7 @@ def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"page:{next_page}"),
     ])
 
+    # Style, Speed, Strength
     style_text = "🎨 Стиль: Вектор" if settings.style == "vector" else "👾 Стиль: Пиксель"
     speed_map = {"slow": "🐢 Медленно", "normal": "⚡ Нормально", "fast": "🚀 Быстро"}
     strength_map = {"soft": "🪶 Мягко", "normal": "📏 Нормально", "strong": "💥 Сильно"}
@@ -166,14 +238,14 @@ def format_status_text(settings: UserSettings) -> str:
     if settings.custom_motion:
         motion_desc = f"✍️ Своё движение: «{settings.custom_motion}»"
     else:
-        motion_desc = f"🎬 Анимация: {ALL_PRESET_NAMES.get(settings.preset, settings.preset)}"
+        motion_desc = f"🎬 Анимация: <b>{ALL_PRESET_NAMES.get(settings.preset, settings.preset)}</b>"
 
     style_desc = "Вектор (гладкие кривые)" if settings.style == "vector" else "Пиксель (чёткие пиксели)"
     speed_desc = {"slow": "Медленно", "normal": "Нормально", "fast": "Быстро"}[settings.speed]
     strength_desc = {"soft": "Мягко", "normal": "Нормально", "strong": "Сильно"}[settings.strength]
 
     return (
-        "✨ <b>Конвертер картинок и ZIP в анимированные стикеры Telegram</b>\n\n"
+        "✨ <b>Конвертер картинок и ZIP в стикеры Telegram (70 анимаций)</b>\n\n"
         f"{motion_desc}\n"
         f"🎨 <b>Стиль:</b> {style_desc}\n"
         f"⚡ <b>Скорость:</b> {speed_desc} | 📏 <b>Сила:</b> {strength_desc}\n\n"
@@ -254,6 +326,7 @@ def parse_motion_params(settings: UserSettings) -> dict:
         "heartbeat": False,
         "tremble": False,
         "bounce": False,
+        "phase_shift": False,
     }
 
     if settings.custom_motion:
@@ -295,46 +368,89 @@ def parse_motion_params(settings: UserSettings) -> dict:
         return params
 
     p = settings.preset
-    if p == "joy":
-        params.update({"dy": 44.0 * amp_mult, "rot": 8.0 * amp_mult, "sx": 7.0 * amp_mult, "sy": 9.0 * amp_mult, "bounce": True})
-    elif p == "love":
-        params.update({"sx": 12.0 * amp_mult, "sy": 12.0 * amp_mult, "rot": 6.0 * amp_mult, "heartbeat": True})
-    elif p == "laugh":
-        params.update({"dy": 16.0 * amp_mult, "rot": 7.0 * amp_mult, "tremble": True})
-    elif p == "nod":
-        params.update({"dy": 26.0 * amp_mult, "sy": 6.0 * amp_mult})
-    elif p == "shake_no":
-        params.update({"dx": 28.0 * amp_mult, "rot": 6.0 * amp_mult})
-    elif p == "anger":
-        params.update({"dx": 14.0 * amp_mult, "sx": 8.0 * amp_mult, "sy": 8.0 * amp_mult, "tremble": True})
-    elif p == "sad":
-        params.update({"dy": 18.0 * amp_mult, "rot": 5.0 * amp_mult, "sy": 6.0 * amp_mult})
-    elif p == "shock":
-        params.update({"sx": 14.0 * amp_mult, "sy": 14.0 * amp_mult, "dy": 16.0 * amp_mult, "tremble": True})
-    elif p == "shy":
-        params.update({"rot": 10.0 * amp_mult, "dx": 12.0 * amp_mult, "sx": 4.0 * amp_mult})
-    elif p == "cool":
-        params.update({"rot": 12.0 * amp_mult, "dy": 14.0 * amp_mult, "sx": 5.0 * amp_mult})
-    elif p == "levitate":
-        params.update({"dy": 26.0 * amp_mult, "rot": 4.0 * amp_mult})
-    elif p == "pulse":
-        params.update({"sx": 11.0 * amp_mult, "sy": 11.0 * amp_mult})
-    elif p == "pendulum":
-        params.update({"rot": 16.0 * amp_mult})
-    elif p == "bounce":
-        params.update({"dy": 46.0 * amp_mult, "sx": 8.0 * amp_mult, "sy": 10.0 * amp_mult, "bounce": True})
-    elif p == "jelly":
-        params.update({"sx": 14.0 * amp_mult, "sy": 14.0 * amp_mult, "rot": 5.0 * amp_mult})
-    elif p == "spin":
-        params.update({"spin": True})
-    elif p == "bell":
-        params.update({"rot": 18.0 * amp_mult, "tremble": True})
-    elif p == "sway_x":
-        params.update({"dx": 32.0 * amp_mult})
-    elif p == "sway_y":
-        params.update({"dy": 32.0 * amp_mult})
-    elif p == "tilt_pop":
-        params.update({"rot": 12.0 * amp_mult, "sx": 10.0 * amp_mult, "sy": 10.0 * amp_mult})
+    mapping = {
+        # Emotions (20)
+        "joy": {"dy": 44.0, "rot": 8.0, "sx": 7.0, "sy": 9.0, "bounce": True},
+        "love": {"sx": 12.0, "sy": 12.0, "rot": 6.0, "heartbeat": True},
+        "laugh": {"dy": 16.0, "rot": 7.0, "tremble": True},
+        "nod": {"dy": 26.0, "sy": 6.0},
+        "shake_no": {"dx": 28.0, "rot": 6.0},
+        "anger": {"dx": 14.0, "sx": 8.0, "sy": 8.0, "tremble": True},
+        "sad": {"dy": 18.0, "rot": 5.0, "sy": 6.0},
+        "shock": {"sx": 14.0, "sy": 14.0, "dy": 16.0, "tremble": True},
+        "shy": {"rot": 10.0, "dx": 12.0, "sx": 4.0},
+        "cool": {"rot": 12.0, "dy": 14.0, "sx": 5.0},
+        "cry_sob": {"dy": 20.0, "sx": 5.0, "sy": 8.0, "tremble": True},
+        "wink": {"rot": 9.0, "sx": 8.0, "sy": 4.0},
+        "yawn": {"sy": 14.0, "sx": 6.0, "dy": 12.0},
+        "dizzy": {"dx": 22.0, "dy": 14.0, "rot": 16.0, "phase_shift": True},
+        "party": {"dy": 38.0, "rot": 14.0, "sx": 8.0, "sy": 8.0, "bounce": True},
+        "evil": {"sx": 9.0, "sy": 9.0, "rot": 7.0},
+        "freeze": {"dx": 12.0, "tremble": True},
+        "hot": {"dy": 14.0, "sx": 9.0, "sy": 7.0, "mode": "jelly"},
+        "think": {"rot": 11.0, "dy": 10.0},
+        "plead": {"sx": 10.0, "sy": 10.0, "rot": 5.0},
+        # Basic (20)
+        "levitate": {"dy": 26.0, "rot": 4.0},
+        "pulse": {"sx": 11.0, "sy": 11.0},
+        "pendulum": {"rot": 16.0},
+        "bounce": {"dy": 46.0, "sx": 8.0, "sy": 10.0, "bounce": True},
+        "jelly": {"sx": 14.0, "sy": 14.0, "rot": 5.0, "mode": "jelly"},
+        "spin": {"spin": True},
+        "bell": {"rot": 18.0, "tremble": True},
+        "sway_x": {"dx": 32.0},
+        "sway_y": {"dy": 32.0},
+        "tilt_pop": {"rot": 12.0, "sx": 10.0, "sy": 10.0},
+        "breathe": {"sx": 7.0, "sy": 7.0, "dy": 8.0},
+        "wobble": {"rot": 12.0, "dx": 14.0},
+        "float_diag": {"dx": 24.0, "dy": 24.0},
+        "rock_boat": {"rot": 15.0, "dx": 16.0, "dy": 8.0, "phase_shift": True},
+        "tick_tock": {"rot": 14.0, "freq": max(2, speed_mult)},
+        "zoom_in_out": {"sx": 16.0, "sy": 16.0},
+        "stretch_h": {"sx": 16.0, "sy": 4.0, "mode": "jelly"},
+        "stretch_v": {"sx": 4.0, "sy": 16.0, "mode": "jelly"},
+        "orbit_small": {"dx": 22.0, "dy": 22.0, "phase_shift": True},
+        "gentle_wave": {"dx": 18.0, "dy": 14.0, "rot": 7.0, "phase_shift": True},
+        # Physics (15)
+        "spring_up": {"dy": 48.0, "sy": 12.0, "sx": 8.0, "bounce": True},
+        "spring_side": {"dx": 36.0, "sx": 10.0, "mode": "jelly"},
+        "recoil": {"dx": 28.0, "rot": 12.0, "sx": 8.0},
+        "vibrate_fast": {"dx": 10.0, "dy": 6.0, "tremble": True, "freq": max(2, speed_mult)},
+        "quiver": {"dx": 7.0, "rot": 4.0, "tremble": True},
+        "squash_drop": {"dy": 36.0, "sx": 12.0, "sy": 14.0, "bounce": True, "mode": "jelly"},
+        "rubber_band": {"sx": 16.0, "sy": 14.0, "mode": "jelly", "freq": max(2, speed_mult)},
+        "flip_swing": {"rot": 24.0, "dy": 16.0},
+        "earthquake": {"dx": 18.0, "dy": 14.0, "rot": 8.0, "tremble": True},
+        "piston": {"dy": 38.0, "freq": max(2, speed_mult)},
+        "trampoline": {"dy": 50.0, "sx": 10.0, "sy": 12.0, "bounce": True},
+        "gyro": {"spin": True, "sx": 6.0, "sy": 6.0},
+        "slingshot": {"dx": 34.0, "sx": 12.0, "rot": 9.0},
+        "hammer": {"dy": 40.0, "rot": 15.0, "bounce": True},
+        "kick_right": {"dx": 34.0, "rot": 16.0, "dy": 12.0},
+        # Reactions (15)
+        "applause": {"dy": 20.0, "sx": 9.0, "sy": 9.0, "freq": max(2, speed_mult)},
+        "alert": {"rot": 16.0, "sx": 12.0, "sy": 12.0, "tremble": True},
+        "cheer": {"dy": 42.0, "rot": 10.0, "bounce": True},
+        "panic": {"dx": 22.0, "rot": 14.0, "tremble": True, "freq": max(2, speed_mult)},
+        "hypno": {"spin": True, "sx": 10.0, "sy": 10.0},
+        "sneak": {"dx": 26.0, "rot": 8.0, "dy": 10.0},
+        "bow": {"rot": 18.0, "dy": 22.0},
+        "salute": {"dy": 24.0, "rot": 6.0, "sx": 6.0},
+        "dance_groove": {"dx": 22.0, "dy": 16.0, "rot": 12.0, "sx": 7.0, "sy": 7.0},
+        "dance_hop": {"dy": 36.0, "rot": 14.0, "bounce": True},
+        "drunk_sway": {"dx": 26.0, "rot": 18.0, "dy": 12.0, "phase_shift": True},
+        "hiccup": {"dy": 28.0, "sy": 11.0, "sx": 7.0, "bounce": True},
+        "sneeze": {"dy": 32.0, "rot": 15.0, "sx": 12.0, "sy": 12.0, "tremble": True},
+        "heartbeat_fast": {"sx": 14.0, "sy": 14.0, "heartbeat": True, "freq": max(2, speed_mult)},
+        "celebrate_pop": {"sx": 15.0, "sy": 15.0, "rot": 12.0, "dy": 20.0},
+    }
+
+    cfg = mapping.get(p, {"dy": 26.0, "rot": 6.0})
+    for k, v in cfg.items():
+        if k in ("dx", "dy", "rot", "sx", "sy"):
+            params[k] = float(v) * amp_mult
+        else:
+            params[k] = v
 
     return params
 
@@ -406,7 +522,7 @@ def build_vector_shapes(
     img: Image.Image,
     target_w: float,
     target_h: float,
-    num_colors: int = 16,
+    num_colors: int = 18,
     eps_factor: float = 0.0022,
 ) -> List[dict]:
     w, h = img.size
@@ -588,9 +704,10 @@ def generate_keyframes(params: dict) -> Tuple[list, list, list]:
         t = (f / TOTAL_FRAMES) * freq
         phase = 2.0 * math.pi * (t % 1.0)
         s1 = math.sin(phase)
+        c1 = math.cos(phase)
 
         dx = params["dx"] * s1
-        dy = params["dy"] * s1
+        dy = params["dy"] * (c1 if params["phase_shift"] else s1)
         rot = params["rot"] * s1
         sx = 100.0 + params["sx"] * s1
         sy = 100.0 - params["sy"] * s1 if params["mode"] == "jelly" else 100.0 + params["sy"] * s1
@@ -717,10 +834,17 @@ def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
     return tgs
 
 
+async def send_tgs_as_sticker(message: Message, tgs_bytes: bytes):
+    """Send TGS strictly as an animated Telegram sticker."""
+    sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
+    await message.answer_sticker(sticker=sticker_file)
+
+
 router = Router()
 
 
 @router.message(CommandStart())
+@router.message(Command("menu"))
 async def cmd_start(message: Message):
     settings = get_settings(message.from_user.id)
     await message.answer(
@@ -735,10 +859,10 @@ async def cb_noop(callback: CallbackQuery):
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("tab:"))
-async def cb_tab(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("cat:"))
+async def cb_category(callback: CallbackQuery):
     settings = get_settings(callback.from_user.id)
-    settings.tab = callback.data.split(":", 1)[1]
+    settings.category = callback.data.split(":", 1)[1]
     settings.page = 0
     await callback.message.edit_text(
         format_status_text(settings),
@@ -806,8 +930,7 @@ async def handle_photo(message: Message, bot: Bot):
         img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
         tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
-        sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
-        await message.answer_sticker(sticker=sticker_file)
+        await send_tgs_as_sticker(message, tgs_bytes)
     except Exception as exc:
         logger.exception("Error processing photo")
         await message.answer(f"❌ Ошибка при создании стикера: {exc}")
@@ -830,8 +953,7 @@ async def handle_sticker(message: Message, bot: Bot):
         img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
         tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
-        sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
-        await message.answer_sticker(sticker=sticker_file)
+        await send_tgs_as_sticker(message, tgs_bytes)
     except Exception as exc:
         logger.exception("Error processing sticker")
         await message.answer(f"❌ Ошибка при обработке стикера: {exc}")
@@ -843,6 +965,7 @@ async def handle_sticker(message: Message, bot: Bot):
 async def handle_document(message: Message, bot: Bot):
     doc = message.document
     fname = (doc.file_name or "").lower()
+    mime = (doc.mime_type or "").lower()
     settings = get_settings(message.from_user.id)
 
     if fname.endswith(".zip"):
@@ -902,7 +1025,7 @@ async def handle_document(message: Message, bot: Bot):
             await wait_msg.delete()
         return
 
-    if any(fname.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
+    if any(fname.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")) or mime.startswith("image/"):
         wait_msg = await message.answer("⏳ Генерирую анимированный стикер...")
         try:
             file = await bot.get_file(doc.file_id)
@@ -911,8 +1034,7 @@ async def handle_document(message: Message, bot: Bot):
             img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
             tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
-            sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
-            await message.answer_sticker(sticker=sticker_file)
+            await send_tgs_as_sticker(message, tgs_bytes)
         except Exception as exc:
             logger.exception("Error processing document image")
             await message.answer(f"❌ Ошибка при создании стикера: {exc}")
