@@ -6,10 +6,8 @@ import logging
 import math
 import os
 import re
-import shutil
-import tempfile
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import aiohttp
@@ -17,10 +15,9 @@ from aiohttp import web
 import cv2
 import numpy as np
 from PIL import Image
-import vtracer
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -124,7 +121,6 @@ def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
 
     rows: List[List[InlineKeyboardButton]] = []
 
-    # Tabs
     em_label = "✅ 😊 Эмоции" if settings.tab == "emotions" else "😊 Эмоции"
     reg_label = "✅ 📦 Обычные" if settings.tab == "regular" else "📦 Обычные"
     rows.append([
@@ -132,7 +128,6 @@ def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=reg_label, callback_data="tab:regular"),
     ])
 
-    # Preset buttons (2 per row)
     row_buf: List[InlineKeyboardButton] = []
     for key, title in page_items:
         active = (settings.custom_motion is None and settings.preset == key)
@@ -144,7 +139,6 @@ def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
     if row_buf:
         rows.append(row_buf)
 
-    # Pagination
     total_pages = max(1, math.ceil(len(presets) / per_page))
     prev_page = (settings.page - 1) % total_pages
     next_page = (settings.page + 1) % total_pages
@@ -154,7 +148,6 @@ def build_main_keyboard(settings: UserSettings) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"page:{next_page}"),
     ])
 
-    # Style, Speed, Strength
     style_text = "🎨 Стиль: Вектор" if settings.style == "vector" else "👾 Стиль: Пиксель"
     speed_map = {"slow": "🐢 Медленно", "normal": "⚡ Нормально", "fast": "🚀 Быстро"}
     strength_map = {"soft": "🪶 Мягко", "normal": "📏 Нормально", "strong": "💥 Сильно"}
@@ -176,7 +169,7 @@ def format_status_text(settings: UserSettings) -> str:
     else:
         motion_desc = f"🎬 Анимация: {ALL_PRESET_NAMES.get(settings.preset, settings.preset)}"
 
-    style_desc = "Вектор (плавные кривые)" if settings.style == "vector" else "Пиксель (чёткие пиксели)"
+    style_desc = "Вектор (гладкие кривые)" if settings.style == "vector" else "Пиксель (чёткие пиксели)"
     speed_desc = {"slow": "Медленно", "normal": "Нормально", "fast": "Быстро"}[settings.speed]
     strength_desc = {"soft": "Мягко", "normal": "Нормально", "strong": "Сильно"}[settings.strength]
 
@@ -193,7 +186,7 @@ def format_status_text(settings: UserSettings) -> str:
 "
         "📤 <b>Отправьте:</b>
 "
-        "• Картинку (PNG, JPG, WebP, SVG или статичный стикер) → получите готовый живой <b>стикер</b>.
+        "• Картинку (PNG, JPG, WebP или статичный стикер) → получите готовый живой <b>стикер</b>.
 "
         "• <b>.zip</b> архив с картинками → получите архив с <b>.json</b> файлами для <b>@Stickers</b>.
 "
@@ -206,7 +199,6 @@ def remove_solid_background_if_needed(img: Image.Image) -> Image.Image:
     arr = np.array(rgba, dtype=np.uint8)
     alpha = arr[:, :, 3]
 
-    # If image already has meaningful transparency, keep it
     if np.mean(alpha < 240) > 0.03:
         return rgba
 
@@ -221,14 +213,12 @@ def remove_solid_background_if_needed(img: Image.Image) -> Image.Image:
     bg_color = np.median(border_pixels, axis=0)
     border_std = np.std(border_pixels, axis=0)
 
-    # Check if border is fairly uniform (solid background)
     if np.max(border_std) > 28:
         return rgba
 
     rgb = arr[:, :, :3].astype(np.float32)
     dist = np.linalg.norm(rgb - bg_color[None, None, :], axis=2)
 
-    # Flood fill from corners to avoid deleting internal white/colored details
     mask_candidate = (dist < 32).astype(np.uint8) * 255
     ff_mask = np.zeros((h + 2, w + 2), np.uint8)
     seeds = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
@@ -240,7 +230,6 @@ def remove_solid_background_if_needed(img: Image.Image) -> Image.Image:
             cv2.floodFill(temp, ff_mask, (sx, sy), 128)
             bg_mask[temp == 128] = 255
 
-    # Smooth alpha edge slightly
     fg_alpha = 255 - bg_mask
     fg_alpha = cv2.GaussianBlur(fg_alpha, (3, 3), 0.6)
     arr[:, :, 3] = fg_alpha
@@ -361,7 +350,6 @@ def parse_motion_params(settings: UserSettings) -> dict:
 
 
 def compute_safe_target_box(aspect_ratio: float, params: dict) -> Tuple[float, float]:
-    """Compute max width & height inside 512x512 so rotated/scaled/shifted bbox never clips."""
     margin = 10.0
     avail_w = CANVAS_SIZE - 2 * margin - 2 * abs(params["dx"])
     avail_h = CANVAS_SIZE - 2 * margin - 2 * abs(params["dy"])
@@ -372,7 +360,6 @@ def compute_safe_target_box(aspect_ratio: float, params: dict) -> Tuple[float, f
     max_scale_y = 1.0 + abs(params["sy"]) / 100.0
 
     if params["spin"]:
-        # Diagonal must fit in min(avail_w, avail_h)
         max_diag = min(avail_w, avail_h) / max(max_scale_x, max_scale_y)
         base_h = max_diag / math.sqrt(1.0 + aspect_ratio ** 2)
         base_w = base_h * aspect_ratio
@@ -382,9 +369,6 @@ def compute_safe_target_box(aspect_ratio: float, params: dict) -> Tuple[float, f
     cos_t = abs(math.cos(theta))
     sin_t = abs(math.sin(theta))
 
-    # For base height H and width W = r * H:
-    # Rotated & scaled bounding width = H * (r * max_scale_x * cos_t + max_scale_y * sin_t)
-    # Rotated & scaled bounding height = H * (r * max_scale_x * sin_t + max_scale_y * cos_t)
     denom_w = aspect_ratio * max_scale_x * cos_t + max_scale_y * sin_t
     denom_h = aspect_ratio * max_scale_x * sin_t + max_scale_y * cos_t
 
@@ -395,212 +379,148 @@ def compute_safe_target_box(aspect_ratio: float, params: dict) -> Tuple[float, f
     return base_w, base_h
 
 
-def svg_path_to_lottie_shapes(path_d: str, fill_hex: str, scale_x: float, scale_y: float) -> Optional[dict]:
-    tokens = re.findall(r"[MmLlHhVvCcSsQqTtZz]|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", path_d)
-    if not tokens:
-        return None
+def fit_catmull_rom_bezier(pts: np.ndarray, closed: bool = True, tension: float = 0.35) -> Tuple[list, list, list]:
+    """Convert polygon vertices to smooth cubic Bezier tangents for Lottie."""
+    n = len(pts)
+    v_list = []
+    i_list = []
+    o_list = []
 
-    r = int(fill_hex[1:3], 16) / 255.0
-    g = int(fill_hex[3:5], 16) / 255.0
-    b = int(fill_hex[5:7], 16) / 255.0
+    for idx in range(n):
+        p_curr = pts[idx]
+        p_prev = pts[(idx - 1) % n] if closed or idx > 0 else pts[idx]
+        p_next = pts[(idx + 1) % n] if closed or idx < n - 1 else pts[idx]
 
-    subpaths = []
-    curr_v = []
-    curr_i = []
-    curr_o = []
-    closed = False
+        # Detect sharp corners (> 55 deg turn) to keep crisp edges where intended
+        v1 = p_curr - p_prev
+        v2 = p_next - p_curr
+        l1 = np.linalg.norm(v1)
+        l2 = np.linalg.norm(v2)
+        sharp = False
+        if l1 > 1e-4 and l2 > 1e-4:
+            cos_ang = np.clip(np.dot(v1, v2) / (l1 * l2), -1.0, 1.0)
+            if cos_ang < 0.45:
+                sharp = True
 
-    cx, cy = 0.0, 0.0
-    sx, sy = 0.0, 0.0
-    idx = 0
-    cmd = ""
-
-    def flush():
-        nonlocal curr_v, curr_i, curr_o, closed
-        if len(curr_v) >= 2:
-            subpaths.append((curr_v, curr_i, curr_o, closed))
-        curr_v, curr_i, curr_o = [], [], []
-        closed = False
-
-    while idx < len(tokens):
-        t = tokens[idx]
-        if t.isalpha():
-            cmd = t
-            idx += 1
-            if cmd in ("Z", "z"):
-                closed = True
-                cx, cy = sx, sy
-                flush()
-            continue
-
-        if cmd in ("M", "m"):
-            x = float(tokens[idx])
-            y = float(tokens[idx + 1])
-            idx += 2
-            if cmd == "m":
-                x += cx
-                y += cy
-            flush()
-            cx, cy = x, y
-            sx, sy = x, y
-            curr_v.append([cx * scale_x, cy * scale_y])
-            curr_i.append([0.0, 0.0])
-            curr_o.append([0.0, 0.0])
-            cmd = "L" if cmd == "M" else "l"
-
-        elif cmd in ("L", "l"):
-            x = float(tokens[idx])
-            y = float(tokens[idx + 1])
-            idx += 2
-            if cmd == "l":
-                x += cx
-                y += cy
-            cx, cy = x, y
-            curr_v.append([cx * scale_x, cy * scale_y])
-            curr_i.append([0.0, 0.0])
-            curr_o.append([0.0, 0.0])
-
-        elif cmd in ("H", "h"):
-            x = float(tokens[idx])
-            idx += 1
-            if cmd == "h":
-                x += cx
-            cx = x
-            curr_v.append([cx * scale_x, cy * scale_y])
-            curr_i.append([0.0, 0.0])
-            curr_o.append([0.0, 0.0])
-
-        elif cmd in ("V", "v"):
-            y = float(tokens[idx])
-            idx += 1
-            if cmd == "v":
-                y += cy
-            cy = y
-            curr_v.append([cx * scale_x, cy * scale_y])
-            curr_i.append([0.0, 0.0])
-            curr_o.append([0.0, 0.0])
-
-        elif cmd in ("C", "c"):
-            x1, y1 = float(tokens[idx]), float(tokens[idx + 1])
-            x2, y2 = float(tokens[idx + 2]), float(tokens[idx + 3])
-            x, y = float(tokens[idx + 4]), float(tokens[idx + 5])
-            idx += 6
-            if cmd == "c":
-                x1 += cx
-                y1 += cy
-                x2 += cx
-                y2 += cy
-                x += cx
-                y += cy
-            if curr_o:
-                curr_o[-1] = [(x1 - cx) * scale_x, (y1 - cy) * scale_y]
-            curr_v.append([x * scale_x, y * scale_y])
-            curr_i.append([(x2 - x) * scale_x, (y2 - y) * scale_y])
-            curr_o.append([0.0, 0.0])
-            cx, cy = x, y
-
-        elif cmd in ("Q", "q"):
-            qx, qy = float(tokens[idx]), float(tokens[idx + 1])
-            x, y = float(tokens[idx + 2]), float(tokens[idx + 3])
-            idx += 4
-            if cmd == "q":
-                qx += cx
-                qy += cy
-                x += cx
-                y += cy
-            c1x = cx + (2.0 / 3.0) * (qx - cx)
-            c1y = cy + (2.0 / 3.0) * (qy - cy)
-            c2x = x + (2.0 / 3.0) * (qx - x)
-            c2y = y + (2.0 / 3.0) * (qy - y)
-            if curr_o:
-                curr_o[-1] = [(c1x - cx) * scale_x, (c1y - cy) * scale_y]
-            curr_v.append([x * scale_x, y * scale_y])
-            curr_i.append([(c2x - x) * scale_x, (c2y - y) * scale_y])
-            curr_o.append([0.0, 0.0])
-            cx, cy = x, y
+        v_list.append([round(float(p_curr[0]), 2), round(float(p_curr[1]), 2)])
+        if sharp:
+            i_list.append([0.0, 0.0])
+            o_list.append([0.0, 0.0])
         else:
-            idx += 1
+            tangent = (p_next - p_prev) * (tension * 0.5)
+            i_list.append([round(float(-tangent[0]), 2), round(float(-tangent[1]), 2)])
+            o_list.append([round(float(tangent[0]), 2), round(float(tangent[1]), 2)])
 
-    flush()
-    if not subpaths:
-        return None
-
-    items = []
-    for v_list, i_list, o_list, is_closed in subpaths:
-        items.append({
-            "ty": "sh",
-            "ks": {
-                "a": 0,
-                "k": {
-                    "c": is_closed,
-                    "v": [[round(p[0], 2), round(p[1], 2)] for p in v_list],
-                    "i": [[round(p[0], 2), round(p[1], 2)] for p in i_list],
-                    "o": [[round(p[0], 2), round(p[1], 2)] for p in o_list],
-                },
-            },
-        })
-
-    items.append({
-        "ty": "fl",
-        "c": {"a": 0, "k": [round(r, 4), round(g, 4), round(b, 4), 1]},
-        "o": {"a": 0, "k": 100},
-        "r": 1,
-    })
-    items.append({
-        "ty": "tr",
-        "p": {"a": 0, "k": [0, 0]},
-        "a": {"a": 0, "k": [0, 0]},
-        "s": {"a": 0, "k": [100, 100]},
-        "r": {"a": 0, "k": 0},
-        "o": {"a": 0, "k": 100},
-    })
-    return {"ty": "gr", "it": items}
+    return v_list, i_list, o_list
 
 
-def build_vector_shapes(img: Image.Image, target_w: float, target_h: float, color_precision: int = 6) -> List[dict]:
-    # Upscale small icons for smooth Bezier tracing
+def build_vector_shapes(
+    img: Image.Image,
+    target_w: float,
+    target_h: float,
+    num_colors: int = 16,
+    eps_factor: float = 0.0022,
+) -> List[dict]:
+    """Pure OpenCV + NumPy color-quantized contour vectorization with smooth Bezier curves."""
     w, h = img.size
-    scale_up = 1
-    if max(w, h) < 384:
-        scale_up = max(2, int(512 // max(w, h)))
-        work_img = img.resize((w * scale_up, h * scale_up), Image.Resampling.LANCZOS)
+    max_dim = 320
+    scale = min(1.0, max_dim / max(w, h))
+    if scale < 1.0:
+        work = img.resize((max(16, int(w * scale)), max(16, int(h * scale))), Image.Resampling.LANCZOS)
     else:
-        work_img = img
+        work = img.copy()
 
-    buf = io.BytesIO()
-    work_img.save(buf, format="PNG")
-    svg_str = vtracer.convert_raw_image_to_svg(
-        buf.getvalue(),
-        img_format="png",
-        colormode="color",
-        hierarchical="stacked",
-        mode="spline",
-        filter_speckle=4,
-        color_precision=color_precision,
-        layer_difference=16,
-        corner_threshold=60,
-        length_threshold=4.0,
-        max_iterations=10,
-        splice_threshold=45,
-        path_precision=2,
+    arr = np.array(work.convert("RGBA"), dtype=np.uint8)
+    alpha = arr[:, :, 3]
+    fg_mask = alpha >= 110
+    if not np.any(fg_mask):
+        return []
+
+    fg_pixels = arr[:, :, :3][fg_mask].astype(np.float32)
+    k = min(num_colors, max(2, len(np.unique(fg_pixels.reshape(-1, 3), axis=0))))
+
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 16, 1.0)
+    _, labels, centers = cv2.kmeans(
+        fg_pixels, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS
     )
+    centers = np.uint8(np.clip(centers, 0, 255))
 
-    sx = target_w / work_img.width
-    sy = target_h / work_img.height
+    label_map = np.full(alpha.shape, -1, dtype=np.int32)
+    label_map[fg_mask] = labels.flatten()
+
+    # Sort clusters by pixel count (largest/background-most layers first, fine details on top)
+    counts = [(idx, int(np.sum(labels == idx))) for idx in range(k)]
+    counts.sort(key=lambda x: x[1], reverse=True)
+
+    sx = target_w / work.width
+    sy = target_h / work.height
 
     groups: List[dict] = []
-    for match in re.finditer(r'<path[^>]*d="([^"]+)"[^>]*fill="(#[0-9a-fA-F]{6})"', svg_str):
-        d_attr, fill_hex = match.group(1), match.group(2)
-        grp = svg_path_to_lottie_shapes(d_attr, fill_hex, sx, sy)
-        if grp:
-            groups.append(grp)
+    kernel = np.ones((3, 3), np.uint8)
 
-    if not groups:
-        for match in re.finditer(r'<path[^>]*fill="(#[0-9a-fA-F]{6})"[^>]*d="([^"]+)"', svg_str):
-            fill_hex, d_attr = match.group(1), match.group(2)
-            grp = svg_path_to_lottie_shapes(d_attr, fill_hex, sx, sy)
-            if grp:
-                groups.append(grp)
+    for cluster_idx, pix_count in counts:
+        if pix_count < 4:
+            continue
+
+        mask = np.where(label_map == cluster_idx, 255, 0).astype(np.uint8)
+        # Slight morphological close to eliminate sub-pixel seams between adjacent color regions
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+        contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS)
+        if not contours or hierarchy is None:
+            continue
+
+        r, g, b = [int(c) for c in centers[cluster_idx]]
+        shape_items = []
+
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < 3.5:
+                continue
+
+            peri = cv2.arcLength(cnt, True)
+            epsilon = max(0.65, eps_factor * peri)
+            approx = cv2.approxPolyDP(cnt, epsilon, True)
+            if len(approx) < 3:
+                continue
+
+            pts = approx.reshape(-1, 2).astype(np.float32)
+            pts[:, 0] *= sx
+            pts[:, 1] *= sy
+
+            v_list, i_list, o_list = fit_catmull_rom_bezier(pts, closed=True, tension=0.36)
+            shape_items.append({
+                "ty": "sh",
+                "ks": {
+                    "a": 0,
+                    "k": {
+                        "c": True,
+                        "v": v_list,
+                        "i": i_list,
+                        "o": o_list,
+                    },
+                },
+            })
+
+        if not shape_items:
+            continue
+
+        shape_items.append({
+            "ty": "fl",
+            "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
+            "o": {"a": 0, "k": 100},
+            "r": 1,
+        })
+        shape_items.append({
+            "ty": "tr",
+            "p": {"a": 0, "k": [0, 0]},
+            "a": {"a": 0, "k": [0, 0]},
+            "s": {"a": 0, "k": [100, 100]},
+            "r": {"a": 0, "k": 0},
+            "o": {"a": 0, "k": 100},
+        })
+        # Prepend so largest layers render at the bottom and fine details render on top
+        groups.insert(0, {"ty": "gr", "it": shape_items})
 
     return groups
 
@@ -614,14 +534,12 @@ def build_pixel_shapes(img: Image.Image, target_w: float, target_h: float, max_g
     small = img.resize((gw, gh), Image.Resampling.NEAREST).convert("RGBA")
     arr = np.array(small)
 
-    # Quantize colors slightly to keep JSON compact
     rgb = (arr[:, :, :3] // 8) * 8
     alpha = arr[:, :, 3]
 
     cell_w = target_w / gw
     cell_h = target_h / gh
 
-    # RLE merge horizontal runs of identical color per row
     color_rects: Dict[Tuple[int, int, int], List[Tuple[float, float, float, float]]] = {}
     for y in range(gh):
         x = 0
@@ -674,12 +592,11 @@ def build_pixel_shapes(img: Image.Image, target_w: float, target_h: float, max_g
 
 
 def generate_keyframes(params: dict) -> Tuple[list, list, list]:
-    """Generate smooth seamless looped keyframes for Position, Scale, Rotation."""
     pos_kf = []
     scale_kf = []
     rot_kf = []
 
-    step = 3  # keyframe every 3 frames (20 keyframes/sec -> ultra smooth & compact JSON)
+    step = 3
     frames = list(range(0, TOTAL_FRAMES, step)) + [TOTAL_FRAMES]
     freq = params["freq"]
 
@@ -687,7 +604,6 @@ def generate_keyframes(params: dict) -> Tuple[list, list, list]:
         t = (f / TOTAL_FRAMES) * freq
         phase = 2.0 * math.pi * (t % 1.0)
         s1 = math.sin(phase)
-        c1 = math.cos(phase)
 
         dx = params["dx"] * s1
         dy = params["dy"] * s1
@@ -696,7 +612,6 @@ def generate_keyframes(params: dict) -> Tuple[list, list, list]:
         sy = 100.0 - params["sy"] * s1 if params["mode"] == "jelly" else 100.0 + params["sy"] * s1
 
         if params["bounce"]:
-            # Seamless bounce upward (negative Y)
             b = abs(math.sin(phase * 0.5))
             dy = -abs(params["dy"]) * (b ** 0.75) + abs(params["dy"]) * 0.35
             squash = math.cos(phase)
@@ -724,7 +639,6 @@ def generate_keyframes(params: dict) -> Tuple[list, list, list]:
         scale_kf.append({"t": f, "s": [round(sx, 2), round(sy, 2), 100]})
         rot_kf.append({"t": f, "s": [round(rot, 2)]})
 
-    # Ensure exact loop closure at TOTAL_FRAMES
     pos_kf[-1]["s"] = list(pos_kf[0]["s"])
     scale_kf[-1]["s"] = list(scale_kf[0]["s"])
     if not params["spin"]:
@@ -744,11 +658,11 @@ def create_lottie_dict(img: Image.Image, settings: UserSettings) -> dict:
     if settings.style == "pixel":
         shapes = build_pixel_shapes(cropped, target_w, target_h, max_grid=36)
     else:
-        shapes = build_vector_shapes(cropped, target_w, target_h, color_precision=6)
+        shapes = build_vector_shapes(cropped, target_w, target_h, num_colors=18, eps_factor=0.0022)
 
     pos_kf, scale_kf, rot_kf = generate_keyframes(params)
 
-    lottie = {
+    return {
         "v": "5.7.4",
         "fr": FPS,
         "ip": 0,
@@ -781,11 +695,9 @@ def create_lottie_dict(img: Image.Image, settings: UserSettings) -> dict:
             }
         ],
     }
-    return lottie
 
 
 def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
-    """Build TGS (gzipped Lottie JSON) and ensure size is strictly < 64 KB."""
     lottie = create_lottie_dict(img, settings)
     raw = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
     tgs = gzip.compress(raw, compresslevel=9)
@@ -793,7 +705,6 @@ def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
     if len(tgs) <= MAX_TGS_BYTES:
         return tgs
 
-    # Adaptive simplification if complex image exceeds 64 KB
     clean_img = crop_to_content(remove_solid_background_if_needed(img))
     aspect = clean_img.width / max(1, clean_img.height)
     params = parse_motion_params(settings)
@@ -805,8 +716,9 @@ def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
             grid = [28, 22, 16][attempt]
             shapes = build_pixel_shapes(clean_img, target_w, target_h, max_grid=grid)
         else:
-            prec = [5, 4, 3][attempt]
-            shapes = build_vector_shapes(clean_img, target_w, target_h, color_precision=prec)
+            colors = [12, 8, 6][attempt]
+            eps = [0.0035, 0.0055, 0.0085][attempt]
+            shapes = build_vector_shapes(clean_img, target_w, target_h, num_colors=colors, eps_factor=eps)
 
         lottie["layers"][0]["shapes"] = shapes
         lottie["layers"][0]["ks"]["p"]["k"] = pos_kf
@@ -819,14 +731,6 @@ def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
             return tgs
 
     return tgs
-
-
-def load_image_from_bytes(data: bytes, filename: str = "") -> Image.Image:
-    lower = filename.lower()
-    if lower.endswith(".svg") or data.lstrip().startswith(b"<svg") or b"<svg" in data[:300]:
-        # Fallback rasterization via OpenCV/PIL if SVG text is sent
-        raise ValueError("SVG_UNSUPPORTED_DIRECTLY")
-    return Image.open(io.BytesIO(data)).convert("RGBA")
 
 
 router = Router()
@@ -1072,7 +976,7 @@ async def self_ping_loop():
         return
     async with aiohttp.ClientSession() as session:
         while True:
-            await asyncio.sleep(600)  # 10 minutes
+            await asyncio.sleep(600)
             try:
                 async with session.get(SELF_PING_URL, timeout=15) as resp:
                     logger.info("Self-ping %s -> %s", SELF_PING_URL, resp.status)
