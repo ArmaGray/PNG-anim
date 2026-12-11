@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import os
-import re
 import zipfile
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -174,22 +173,13 @@ def format_status_text(settings: UserSettings) -> str:
     strength_desc = {"soft": "Мягко", "normal": "Нормально", "strong": "Сильно"}[settings.strength]
 
     return (
-        "✨ <b>Конвертер картинок и ZIP в анимированные стикеры Telegram</b>
-
-"
-        f"{motion_desc}
-"
-        f"🎨 <b>Стиль:</b> {style_desc}
-"
-        f"⚡ <b>Скорость:</b> {speed_desc} | 📏 <b>Сила:</b> {strength_desc}
-
-"
-        "📤 <b>Отправьте:</b>
-"
-        "• Картинку (PNG, JPG, WebP или статичный стикер) → получите готовый живой <b>стикер</b>.
-"
-        "• <b>.zip</b> архив с картинками → получите архив с <b>.json</b> файлами для <b>@Stickers</b>.
-"
+        "✨ <b>Конвертер картинок и ZIP в анимированные стикеры Telegram</b>\n\n"
+        f"{motion_desc}\n"
+        f"🎨 <b>Стиль:</b> {style_desc}\n"
+        f"⚡ <b>Скорость:</b> {speed_desc} | 📏 <b>Сила:</b> {strength_desc}\n\n"
+        "📤 <b>Отправьте:</b>\n"
+        "• Картинку (PNG, JPG, WebP или статичный стикер) → получите готовый живой <b>стикер</b>.\n"
+        "• <b>.zip</b> архив с картинками → получите архив с <b>.json</b> файлами для <b>@Stickers</b>.\n"
         "• <b>Текстом</b> описание движения (например: <i>«быстро подпрыгивает и качается»</i>)."
     )
 
@@ -380,7 +370,6 @@ def compute_safe_target_box(aspect_ratio: float, params: dict) -> Tuple[float, f
 
 
 def fit_catmull_rom_bezier(pts: np.ndarray, closed: bool = True, tension: float = 0.35) -> Tuple[list, list, list]:
-    """Convert polygon vertices to smooth cubic Bezier tangents for Lottie."""
     n = len(pts)
     v_list = []
     i_list = []
@@ -391,7 +380,6 @@ def fit_catmull_rom_bezier(pts: np.ndarray, closed: bool = True, tension: float 
         p_prev = pts[(idx - 1) % n] if closed or idx > 0 else pts[idx]
         p_next = pts[(idx + 1) % n] if closed or idx < n - 1 else pts[idx]
 
-        # Detect sharp corners (> 55 deg turn) to keep crisp edges where intended
         v1 = p_curr - p_prev
         v2 = p_next - p_curr
         l1 = np.linalg.norm(v1)
@@ -421,7 +409,6 @@ def build_vector_shapes(
     num_colors: int = 16,
     eps_factor: float = 0.0022,
 ) -> List[dict]:
-    """Pure OpenCV + NumPy color-quantized contour vectorization with smooth Bezier curves."""
     w, h = img.size
     max_dim = 320
     scale = min(1.0, max_dim / max(w, h))
@@ -448,7 +435,6 @@ def build_vector_shapes(
     label_map = np.full(alpha.shape, -1, dtype=np.int32)
     label_map[fg_mask] = labels.flatten()
 
-    # Sort clusters by pixel count (largest/background-most layers first, fine details on top)
     counts = [(idx, int(np.sum(labels == idx))) for idx in range(k)]
     counts.sort(key=lambda x: x[1], reverse=True)
 
@@ -463,7 +449,6 @@ def build_vector_shapes(
             continue
 
         mask = np.where(label_map == cluster_idx, 255, 0).astype(np.uint8)
-        # Slight morphological close to eliminate sub-pixel seams between adjacent color regions
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
         contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS)
@@ -519,7 +504,6 @@ def build_vector_shapes(
             "r": {"a": 0, "k": 0},
             "o": {"a": 0, "k": 100},
         })
-        # Prepend so largest layers render at the bottom and fine details render on top
         groups.insert(0, {"ty": "gr", "it": shape_items})
 
     return groups
@@ -907,8 +891,7 @@ async def handle_document(message: Message, bot: Bot):
                 caption=(
                     f"✅ Готово! Конвертировано файлов: <b>{converted_count}</b>"
                     + (f" (ошибок: {errors_count})" if errors_count else "")
-                    + "
-Архив содержит чистые Lottie <code>.json</code> файлы для загрузки в @Stickers."
+                    + "\nАрхив содержит чистые Lottie <code>.json</code> файлы для загрузки в @Stickers."
                 ),
                 parse_mode="HTML",
             )
