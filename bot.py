@@ -722,6 +722,10 @@ def build_pixel_shapes(img: Image.Image, target_w: float, target_h: float, max_g
 
 
 def generate_keyframes(params: dict) -> Tuple[list, list, list]:
+    """
+    Генерирует ключевые кадры в формате Lottie с 2D-векторами [x, y]
+    и обязательными касательными i/o для полного соответствия спецификации Telegram TGS.
+    """
     pos_kf = []
     scale_kf = []
     rot_kf = []
@@ -730,7 +734,7 @@ def generate_keyframes(params: dict) -> Tuple[list, list, list]:
     frames = list(range(0, TOTAL_FRAMES, step)) + [TOTAL_FRAMES]
     freq = params["freq"]
 
-    for f in frames:
+    for i, f in enumerate(frames):
         t = (f / TOTAL_FRAMES) * freq
         phase = 2.0 * math.pi * (t % 1.0)
         s1 = math.sin(phase)
@@ -765,15 +769,33 @@ def generate_keyframes(params: dict) -> Tuple[list, list, list]:
 
         px = round(CANVAS_SIZE / 2.0 + dx, 2)
         py = round(CANVAS_SIZE / 2.0 + dy, 2)
+        rsx = round(sx, 2)
+        rsy = round(sy, 2)
+        rrot = round(rot, 2)
 
-        pos_kf.append({"t": f, "s": [px, py, 0]})
-        scale_kf.append({"t": f, "s": [round(sx, 2), round(sy, 2), 100]})
-        rot_kf.append({"t": f, "s": [round(rot, 2)]})
-
-    pos_kf[-1]["s"] = list(pos_kf[0]["s"])
-    scale_kf[-1]["s"] = list(scale_kf[0]["s"])
-    if not params["spin"]:
-        rot_kf[-1]["s"] = list(rot_kf[0]["s"])
+        if i < len(frames) - 1:
+            pos_kf.append({
+                "t": f,
+                "s": [px, py],
+                "i": {"x": 0.667, "y": 1},
+                "o": {"x": 0.333, "y": 0},
+            })
+            scale_kf.append({
+                "t": f,
+                "s": [rsx, rsy],
+                "i": {"x": [0.667, 0.667], "y": [1, 1]},
+                "o": {"x": [0.333, 0.333], "y": [0, 0]},
+            })
+            rot_kf.append({
+                "t": f,
+                "s": [rrot],
+                "i": {"x": [0.667], "y": [1]},
+                "o": {"x": [0.333], "y": [0]},
+            })
+        else:
+            pos_kf.append({"t": f, "s": list(pos_kf[0]["s"])})
+            scale_kf.append({"t": f, "s": list(scale_kf[0]["s"])})
+            rot_kf.append({"t": f, "s": [rrot] if params["spin"] else list(rot_kf[0]["s"])})
 
     return pos_kf, scale_kf, rot_kf
 
@@ -796,6 +818,7 @@ def create_lottie_dict(img: Image.Image, settings: UserSettings) -> dict:
     pos_kf, scale_kf, rot_kf = generate_keyframes(params)
 
     return {
+        "tgs": 1,
         "v": "5.7.4",
         "fr": FPS,
         "ip": 0,
@@ -816,7 +839,7 @@ def create_lottie_dict(img: Image.Image, settings: UserSettings) -> dict:
                     "o": {"a": 0, "k": 100},
                     "r": {"a": 1, "k": rot_kf},
                     "p": {"a": 1, "k": pos_kf},
-                    "a": {"a": 0, "k": [round(target_w / 2.0, 2), round(target_h / 2.0, 2), 0]},
+                    "a": {"a": 0, "k": [round(target_w / 2.0, 2), round(target_h / 2.0, 2)]},
                     "s": {"a": 1, "k": scale_kf},
                 },
                 "ao": 0,
@@ -875,8 +898,7 @@ def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
 
 async def send_tgs_as_sticker(bot: Bot, chat_id: int, tgs_bytes: bytes):
     """
-    Отправляет .tgs строго как анимированный стикер через прямой вызов Bot API sendSticker,
-    чтобы Telegram никогда не превращал его в обычный документ (File).
+    Отправляет .tgs строго как анимированный стикер через прямой вызов Bot API sendSticker.
     """
     form = aiohttp.FormData()
     form.add_field("chat_id", str(chat_id))
