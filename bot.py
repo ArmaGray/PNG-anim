@@ -7,7 +7,7 @@ import time
 import threading
 import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageFilter, ImageChops
+from PIL import Image, ImageFilter
 
 try:
     import cairosvg
@@ -91,7 +91,6 @@ for eid, lbl in EMOTION_EFFECTS:
 # 3. ВЕКТОРИЗАТОР С ЧИСТКОЙ ШУМА И ПЛАВНЫМИ КОНТУРАМИ
 # ==========================================
 def clean_indexed_grid(grid, gw, gh, passes=2):
-    """Убирает пиксельный шум и ступеньки за счёт заливки доминирующим соседним цветом."""
     cur = [row[:] for row in grid]
     for _ in range(passes):
         nxt = [row[:] for row in cur]
@@ -100,7 +99,6 @@ def clean_indexed_grid(grid, gw, gh, passes=2):
                 c = cur[y][x]
                 if c is None:
                     continue
-                # Соседи (4 прямых с весом 2, 4 диагональных с весом 1)
                 counts = {}
                 same_cardinal = 0
                 for dy, dx, w in [(-1, 0, 2), (1, 0, 2), (0, -1, 2), (0, 1, 2),
@@ -110,7 +108,6 @@ def clean_indexed_grid(grid, gw, gh, passes=2):
                         counts[nc] = counts.get(nc, 0) + w
                         if w == 2 and nc == c:
                             same_cardinal += 1
-                # Если пиксель торчит "зубцом" (меньше 2 прямых соседей своего цвета)
                 if same_cardinal <= 1 and counts:
                     best_c, best_w = max(counts.items(), key=lambda item: item[1])
                     if best_w >= 6:
@@ -147,7 +144,6 @@ def simplify_closed_polygon(poly, epsilon):
     return res if len(res) >= 3 else poly
 
 def chaikin_corner_preserving(pts, iterations=1):
-    """Сглаживает контур, сохраняя острые углы (например, углы букв)."""
     res = list(pts)
     for _ in range(iterations):
         n = len(res)
@@ -165,7 +161,7 @@ def chaikin_corner_preserving(pts, iterations=1):
             is_corner = False
             if l1 > 0 and l2 > 0:
                 cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cos_a < 0.45:  # Угол острее ~63 градусов оставляем четким
+                if cos_a < 0.45:
                     is_corner = True
 
             if is_corner:
@@ -271,7 +267,6 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.55):
 def vectorize_high_quality(img_bytes, grid_size=340, max_colors=18, epsilon=0.55):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
 
-    # 1. Очистка и сглаживание альфа-маски (убираем рваную бахрому по краям)
     r_ch, g_ch, b_ch, a_ch = im.split()
     a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=0.8))
     a_ch = a_ch.point(lambda p: 255 if p >= 140 else 0)
@@ -294,18 +289,14 @@ def vectorize_high_quality(img_bytes, grid_size=340, max_colors=18, epsilon=0.55
     g_scale = min(grid_size / orig_w, grid_size / orig_h)
     gw, gh = max(16, int(round(orig_w * g_scale))), max(16, int(round(orig_h * g_scale)))
 
-    # 2. Ресайз и заливка полупрозрачных пограничных пикселей цветом непрозрачных соседей
     small = im.resize((gw, gh), Image.Resampling.LANCZOS)
     sr, sg, sb, sa = small.split()
 
-    # Убираем грязный ореол сжатия на границе с прозрачностью
     rgb_clean = small.convert("RGB")
     rgb_filtered = rgb_clean.filter(ImageFilter.MedianFilter(size=3))
-    # Внутри объекта оставляем четкие детали, на краях берем отфильтрованный цвет
     edge_mask = sa.filter(ImageFilter.FIND_EDGES).point(lambda p: 255 if p > 30 else 0)
     rgb_merged = Image.composite(rgb_filtered, rgb_clean, edge_mask)
 
-    # 3. Адаптивное квантование (MEDIANCUT сохраняет точные цвета без паразитных оттенков)
     quantized = rgb_merged.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
     pal_raw = quantized.getpalette()
     q_pixels = list(quantized.getdata())
@@ -318,7 +309,6 @@ def vectorize_high_quality(img_bytes, grid_size=340, max_colors=18, epsilon=0.55
             if a_pixels[idx_p] >= 128:
                 grid[y][x] = q_pixels[idx_p]
 
-    # 4. Заливка пиксельного шума соседними цветами (убираем "грязь" и ступеньки)
     grid = clean_indexed_grid(grid, gw, gh, passes=2)
 
     used_indices = {}
@@ -331,7 +321,6 @@ def vectorize_high_quality(img_bytes, grid_size=340, max_colors=18, epsilon=0.55
     if not used_indices:
         return []
 
-    # Фильтруем микроскопический мусор (меньше 0.08% площади)
     min_area = max(4, int(gw * gh * 0.0008))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
@@ -344,7 +333,6 @@ def vectorize_high_quality(img_bytes, grid_size=340, max_colors=18, epsilon=0.55
     shapes_items = []
 
     for c_idx, _ in sorted_colors:
-        # Чуть расширяем нижние слои на 1 пиксель по диагонали, чтобы между цветами не было белых щелей
         mask = [[1 if grid[y][x] == c_idx else 0 for x in range(gw)] for y in range(gh)]
         polys = extract_contours(mask, gw, gh, scale_x, scale_y, off_x, off_y, epsilon=epsilon)
         if not polys:
@@ -369,7 +357,6 @@ def vectorize_high_quality(img_bytes, grid_size=340, max_colors=18, epsilon=0.55
                 "o": {"a": 0, "k": 100},
                 "r": 1
             })
-            # Тонкая обводка тем же цветом перекрывает микро-зазоры между стыками векторных фигур
             group_items.append({
                 "ty": "st",
                 "c": {"a": 0, "k": color_norm},
