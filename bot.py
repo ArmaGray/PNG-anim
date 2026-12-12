@@ -88,16 +88,16 @@ for eid, lbl in EMOTION_EFFECTS:
     ALL_EFFECTS[eid] = ("emo", lbl)
 
 # ==========================================
-# 3. УЛЬТРА-ЧИСТЫЙ ВЕКТОРИЗАТОР (КОМПЕНСАЦИЯ СЖАТИЯ TELEGRAM)
+# 3. ТОЧНЫЙ ВЕКТОРИЗАТОР (С СОХРАНЕНИЕМ ВСЕХ ЦВЕТОВ И ЧЕТКИХ КРАЕВ)
 # ==========================================
 def snap_pure_color(r, g, b):
-    if r > 220 and g > 220 and b > 220:
+    if r > 235 and g > 235 and b > 235:
         return (255, 255, 255)
-    if r < 40 and g < 40 and b < 40:
+    if r < 25 and g < 25 and b < 25:
         return (0, 0, 0)
     return (r, g, b)
 
-def merge_similar_palette(colors_with_counts, dist_sq_thresh=2400):
+def merge_similar_palette(colors_with_counts, dist_sq_thresh=900):
     clusters = []
     for rgb, cnt in sorted(colors_with_counts, key=lambda x: x[1], reverse=True):
         placed = False
@@ -112,7 +112,8 @@ def merge_similar_palette(colors_with_counts, dist_sq_thresh=2400):
             clusters.append({"rgb": rgb, "count": cnt})
     return [c["rgb"] for c in clusters]
 
-def clean_grid_majority(grid, gw, gh, passes=4):
+def clean_grid_majority(grid, gw, gh, passes=2):
+    """Убирает только одиночные 1-пиксельные выбросы на стыках, не съедая тонкие линии."""
     cur = [row[:] for row in grid]
     for _ in range(passes):
         nxt = [row[:] for row in cur]
@@ -123,16 +124,16 @@ def clean_grid_majority(grid, gw, gh, passes=4):
                     continue
                 counts = {}
                 same_4 = 0
-                for dy, dx, w in [(-1, 0, 2), (1, 0, 2), (0, -1, 2), (0, 1, 2),
-                                  (-1, -1, 1), (-1, 1, 1), (1, -1, 1), (1, 1, 1)]:
+                for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
                     nc = cur[y + dy][x + dx]
                     if nc is not None:
-                        counts[nc] = counts.get(nc, 0) + w
-                        if w == 2 and nc == c:
+                        counts[nc] = counts.get(nc, 0) + 1
+                        if nc == c:
                             same_4 += 1
-                if same_4 <= 1 and counts:
+                # Меняем пиксель ТОЛЬКО если у него 0 соседей своего цвета по прямым сторонам (изолированная точка)
+                if same_4 == 0 and counts:
                     best_c, best_w = max(counts.items(), key=lambda item: item[1])
-                    if best_w >= 5:
+                    if best_w >= 3:
                         nxt[y][x] = best_c
         cur = nxt
     return cur
@@ -165,40 +166,28 @@ def simplify_closed_polygon(poly, epsilon):
     res = p1[:-1] + p2[:-1]
     return res if len(res) >= 3 else poly
 
-def straighten_and_clean_poly(pts, angle_tol_deg=7.5, min_seg_len=3.5):
-    """Удаляет микро-зубцы и выпрямляет почти горизонтальные/вертикальные стороны."""
+def straighten_orthogonal_edges(pts, angle_tol_deg=4.5):
+    """Аккуратно выпрямляет почти горизонтальные и вертикальные линии без искажения формы."""
     n = len(pts)
     if n < 3:
         return pts
-    # 1. Фильтр слишком коротких сегментов-ступенек
-    filtered = [pts[0]]
-    for i in range(1, n):
-        if math.hypot(pts[i][0] - filtered[-1][0], pts[i][1] - filtered[-1][1]) >= min_seg_len:
-            filtered.append(pts[i])
-    if len(filtered) >= 3 and math.hypot(filtered[0][0] - filtered[-1][0], filtered[0][1] - filtered[-1][1]) < min_seg_len:
-        filtered.pop()
-    if len(filtered) < 3:
-        filtered = list(pts)
-
-    # 2. Выравнивание по горизонтали/вертикали
-    m = len(filtered)
-    res = [list(p) for p in filtered]
+    res = [list(p) for p in pts]
     tol = math.tan(math.radians(angle_tol_deg))
-    for i in range(m):
-        j = (i + 1) % m
+    for i in range(n):
+        j = (i + 1) % n
         dx = res[j][0] - res[i][0]
         dy = res[j][1] - res[i][1]
-        if abs(dx) > 4.0 and abs(dy) <= abs(dx) * tol:
+        if abs(dx) > 6.0 and abs(dy) <= abs(dx) * tol:
             mid_y = (res[i][1] + res[j][1]) * 0.5
             res[i][1] = mid_y
             res[j][1] = mid_y
-        elif abs(dy) > 4.0 and abs(dx) <= abs(dy) * tol:
+        elif abs(dy) > 6.0 and abs(dx) <= abs(dy) * tol:
             mid_x = (res[i][0] + res[j][0]) * 0.5
             res[i][0] = mid_x
             res[j][0] = mid_x
     return [(p[0], p[1]) for p in res]
 
-def compute_bezier_tangents(pts, tension=0.18):
+def compute_bezier_tangents(pts, tension=0.16):
     n = len(pts)
     v, in_t, out_t = [], [], []
     for i in range(n):
@@ -215,7 +204,7 @@ def compute_bezier_tangents(pts, tension=0.18):
         is_sharp = False
         if l1 > 0 and l2 > 0:
             cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-            if cos_a < 0.72:
+            if cos_a < 0.75:
                 is_sharp = True
 
         if is_sharp or l1 == 0 or l2 == 0:
@@ -229,7 +218,7 @@ def compute_bezier_tangents(pts, tension=0.18):
 
     return v, in_t, out_t
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=1.05):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.45):
     segments = {}
     def add_seg(p1, p2):
         if p1 != p2:
@@ -280,29 +269,31 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=1.05):
             if len(chain) > 30000:
                 break
 
-        if len(chain) >= 6:
+        if len(chain) >= 4:
             pts = [((p[0] - 1) * 0.5, (p[1] - 1) * 0.5) for p in chain]
             pts = simplify_closed_polygon(pts, epsilon)
             if len(pts) >= 3:
                 scaled = [(off_x + px * scale_x, off_y + py * scale_y) for px, py in pts]
-                scaled = straighten_and_clean_poly(scaled, angle_tol_deg=7.5, min_seg_len=3.5)
+                scaled = straighten_orthogonal_edges(scaled, angle_tol_deg=4.5)
                 polygons.append(scaled)
     return polygons
 
-def vectorize_high_quality(img_bytes, grid_size=400, max_colors=10, epsilon=1.05):
+def vectorize_high_quality(img_bytes, grid_size=440, max_colors=16, epsilon=0.45):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
 
     w0, h0 = im.size
     if w0 == 0 or h0 == 0:
         return []
-    up_scale = max(1.0, 640.0 / max(w0, h0))
-    if up_scale > 1.05:
-        im = im.resize((int(w0 * up_scale), int(h0 * up_scale)), Image.Resampling.BICUBIC)
 
-    # Жестко обрезаем грязную полупрозрачную кайму (альфа < 200 отбрасывается)
+    # Мягкий апскейл до 512px, чтобы не раздувать толщину обводки
+    up_scale = max(1.0, 512.0 / max(w0, h0))
+    if up_scale > 1.05:
+        im = im.resize((int(w0 * up_scale), int(h0 * up_scale)), Image.Resampling.LANCZOS)
+
+    # Легкая очистка полупрозрачной каймы БЕЗ раздутия контура
     r_ch, g_ch, b_ch, a_ch = im.split()
-    a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=1.8))
-    a_ch = a_ch.point(lambda p: 255 if p >= 195 else 0)
+    a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=0.6))
+    a_ch = a_ch.point(lambda p: 255 if p >= 135 else 0)
     im = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
 
     bbox = im.getbbox()
@@ -321,35 +312,29 @@ def vectorize_high_quality(img_bytes, grid_size=400, max_colors=10, epsilon=1.05
     g_scale = min(grid_size / orig_w, grid_size / orig_h)
     gw, gh = max(24, int(round(orig_w * g_scale))), max(24, int(round(orig_h * g_scale)))
 
-    small = im.resize((gw, gh), Image.Resampling.LANCZOS)
+    # NEAREST / BILINEAR после порога сохраняет четкие границы между цветами без смешивания в серый
+    small = im.resize((gw, gh), Image.Resampling.BILINEAR)
     _, _, _, sa = small.split()
-    sa_inner = sa.filter(ImageFilter.MinFilter(size=5))
+    sa = sa.point(lambda p: 255 if p >= 128 else 0)
 
-    rgb_clean = small.convert("RGB").filter(ImageFilter.MedianFilter(size=3))
+    # Берем цвета напрямую из непрозрачных пикселей (никакой эрозии, которая съедала внутренности букв!)
+    rgb_clean = small.convert("RGB")
     quantized = rgb_clean.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
     pal_raw = quantized.getpalette()
     q_pixels = list(quantized.getdata())
     a_pixels = list(sa.getdata())
-    a_in_pixels = list(sa_inner.getdata())
 
-    inner_counts = {}
+    fg_counts = {}
     for idx_p in range(gw * gh):
-        if a_in_pixels[idx_p] >= 128:
+        if a_pixels[idx_p] >= 128:
             c_idx = q_pixels[idx_p]
             rgb = snap_pure_color(pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
-            inner_counts[rgb] = inner_counts.get(rgb, 0) + 1
+            fg_counts[rgb] = fg_counts.get(rgb, 0) + 1
 
-    if not inner_counts:
-        for idx_p in range(gw * gh):
-            if a_pixels[idx_p] >= 128:
-                c_idx = q_pixels[idx_p]
-                rgb = snap_pure_color(pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
-                inner_counts[rgb] = inner_counts.get(rgb, 0) + 1
-
-    if not inner_counts:
+    if not fg_counts:
         return []
 
-    palette = merge_similar_palette(list(inner_counts.items()), dist_sq_thresh=2400)
+    palette = merge_similar_palette(list(fg_counts.items()), dist_sq_thresh=900)
 
     def nearest_pal_idx(r, g, b):
         best_i, best_d = 0, 9999999
@@ -367,7 +352,7 @@ def vectorize_high_quality(img_bytes, grid_size=400, max_colors=10, epsilon=1.05
                 c_idx = q_pixels[idx_p]
                 grid[y][x] = nearest_pal_idx(pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
 
-    grid = clean_grid_majority(grid, gw, gh, passes=4)
+    grid = clean_grid_majority(grid, gw, gh, passes=2)
 
     used_indices = {}
     for y in range(gh):
@@ -379,7 +364,7 @@ def vectorize_high_quality(img_bytes, grid_size=400, max_colors=10, epsilon=1.05
     if not used_indices:
         return []
 
-    min_area = max(8, int(gw * gh * 0.0012))
+    min_area = max(4, int(gw * gh * 0.0005))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
         key=lambda item: item[1],
@@ -392,12 +377,18 @@ def vectorize_high_quality(img_bytes, grid_size=400, max_colors=10, epsilon=1.05
 
     all_foreground_mask = [[1 if grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
 
+    # В Lottie элементы в массиве shapes рисуются СВЕРХУ ВНИЗ (первый в списке = самый верхний слой!).
+    # Поэтому самые мелкие/внутренние цвета ставим ПЕРВЫМИ, а сплошную подложку — ПОСЛЕДНЕЙ в списке!
+    layers_to_build = []
     for layer_order, (c_idx, _) in enumerate(sorted_colors):
         if layer_order == 0:
-            mask = all_foreground_mask
+            layers_to_build.append((c_idx, all_foreground_mask))
         else:
             mask = [[1 if grid[y][x] == c_idx else 0 for x in range(gw)] for y in range(gh)]
+            layers_to_build.append((c_idx, mask))
 
+    # Разворачиваем список: верхние детали идут в начале массива shapes, подложка — в самом конце
+    for c_idx, mask in reversed(layers_to_build):
         polys = extract_contours(mask, gw, gh, scale_x, scale_y, off_x, off_y, epsilon=epsilon)
         if not polys:
             continue
@@ -406,7 +397,7 @@ def vectorize_high_quality(img_bytes, grid_size=400, max_colors=10, epsilon=1.05
         for poly in polys:
             if len(poly) < 3:
                 continue
-            v, in_t, out_t = compute_bezier_tangents(poly, tension=0.18)
+            v, in_t, out_t = compute_bezier_tangents(poly, tension=0.16)
             group_items.append({
                 "ty": "sh",
                 "ks": {"a": 0, "k": {"c": True, "v": v, "i": in_t, "o": out_t}}
@@ -663,9 +654,10 @@ def generate_tgs(img_bytes, effect_id):
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
 
     presets = [
-        (400, 10, 1.05),
-        (340, 8,  1.20),
-        (280, 6,  1.40),
+        (440, 16, 0.45),
+        (380, 12, 0.60),
+        (320, 10, 0.80),
+        (260, 8,  1.00),
     ]
 
     best_tgs = None
