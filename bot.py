@@ -88,16 +88,16 @@ for eid, lbl in EMOTION_EFFECTS:
     ALL_EFFECTS[eid] = ("emo", lbl)
 
 # ==========================================
-# 3. ВЕКТОРИЗАТОР БЕЗ СТУПЕНЕК И БЕЗ РАЗРЫВОВ МЕЖДУ ЦВЕТАМИ
+# 3. ВЕКТОРИЗАТОР С ЧИСТЫМИ ФОРМАМИ (БЕЗ ВСПЛЕСКОВ И БЕЗ ОБВОДОК)
 # ==========================================
 def snap_pure_color(r, g, b):
-    if r > 235 and g > 235 and b > 235:
+    if r > 232 and g > 232 and b > 232:
         return (255, 255, 255)
-    if r < 25 and g < 25 and b < 25:
+    if r < 28 and g < 28 and b < 28:
         return (0, 0, 0)
     return (r, g, b)
 
-def merge_similar_palette(colors_with_counts, dist_sq_thresh=1100):
+def merge_similar_palette(colors_with_counts, dist_sq_thresh=1400):
     clusters = []
     for rgb, cnt in sorted(colors_with_counts, key=lambda x: x[1], reverse=True):
         placed = False
@@ -136,19 +136,16 @@ def clean_grid_majority(grid, gw, gh, passes=3):
         cur = nxt
     return cur
 
-def dilate_mask_8(mask, w, h):
-    """Расширяет маску верхнего слоя на 1 пиксель, чтобы полностью закрыть щель на стыке цветов."""
+def dilate_mask_4(mask, w, h):
+    """Аккуратное перекрытие на 1px только по 4 сторонам (без диагональных выступов)."""
     out = [row[:] for row in mask]
     for y in range(h):
         for x in range(w):
             if mask[y][x]:
-                for dy in (-1, 0, 1):
-                    ny = y + dy
-                    if 0 <= ny < h:
-                        for dx in (-1, 0, 1):
-                            nx = x + dx
-                            if 0 <= nx < w:
-                                out[ny][nx] = 1
+                if y > 0: out[y - 1][x] = 1
+                if y + 1 < h: out[y + 1][x] = 1
+                if x > 0: out[y][x - 1] = 1
+                if x + 1 < w: out[y][x + 1] = 1
     return out
 
 def rdp_simplify(points, epsilon):
@@ -179,86 +176,37 @@ def simplify_closed_polygon(poly, epsilon):
     res = p1[:-1] + p2[:-1]
     return res if len(res) >= 3 else poly
 
-def chaikin_corner_preserving(pts, iterations=2):
-    """Убирает лесенки/ступеньки на наклонных и круглых участках, сохраняя острые углы."""
+def laplacian_smooth_closed(pts, iterations=2, alpha=0.35):
+    """Мягкое выравнивание микро-зубцов без дробления и без острых всплесков."""
     res = list(pts)
     for _ in range(iterations):
         n = len(res)
-        if n < 3:
+        if n < 4:
             break
         nxt = []
         for i in range(n):
             p_prev = res[(i - 1) % n]
             p0 = res[i]
-            p1 = res[(i + 1) % n]
+            p_next = res[(i + 1) % n]
+
             v1x, v1y = p0[0] - p_prev[0], p0[1] - p_prev[1]
-            v2x, v2y = p1[0] - p0[0], p1[1] - p0[1]
+            v2x, v2y = p_next[0] - p0[0], p_next[1] - p0[1]
             l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
 
             is_corner = False
             if l1 > 0 and l2 > 0:
                 cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cos_a < 0.35:
+                if cos_a < 0.25:
                     is_corner = True
 
             if is_corner:
                 nxt.append(p0)
             else:
-                nxt.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
-                nxt.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
+                mx = 0.5 * (p_prev[0] + p_next[0])
+                my = 0.5 * (p_prev[1] + p_next[1])
+                nxt.append((p0[0] * (1.0 - alpha) + mx * alpha, p0[1] * (1.0 - alpha) + my * alpha))
         res = nxt
     return res
-
-def straighten_orthogonal_edges(pts, angle_tol_deg=3.5):
-    n = len(pts)
-    if n < 3:
-        return pts
-    res = [list(p) for p in pts]
-    tol = math.tan(math.radians(angle_tol_deg))
-    for i in range(n):
-        j = (i + 1) % n
-        dx = res[j][0] - res[i][0]
-        dy = res[j][1] - res[i][1]
-        if abs(dx) > 8.0 and abs(dy) <= abs(dx) * tol:
-            mid_y = (res[i][1] + res[j][1]) * 0.5
-            res[i][1] = mid_y
-            res[j][1] = mid_y
-        elif abs(dy) > 8.0 and abs(dx) <= abs(dy) * tol:
-            mid_x = (res[i][0] + res[j][0]) * 0.5
-            res[i][0] = mid_x
-            res[j][0] = mid_x
-    return [(p[0], p[1]) for p in res]
-
-def compute_bezier_tangents(pts, tension=0.22):
-    n = len(pts)
-    v, in_t, out_t = [], [], []
-    for i in range(n):
-        p_prev = pts[(i - 1) % n]
-        p_curr = pts[i]
-        p_next = pts[(i + 1) % n]
-
-        v1x, v1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
-        v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
-        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-
-        v.append([round(p_curr[0], 1), round(p_curr[1], 1)])
-
-        is_sharp = False
-        if l1 > 0 and l2 > 0:
-            cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-            if cos_a < 0.45:
-                is_sharp = True
-
-        if is_sharp or l1 == 0 or l2 == 0:
-            in_t.append([0, 0])
-            out_t.append([0, 0])
-        else:
-            tx = (p_next[0] - p_prev[0]) * tension
-            ty = (p_next[1] - p_prev[1]) * tension
-            in_t.append([round(-tx, 1), round(-ty, 1)])
-            out_t.append([round(tx, 1), round(ty, 1)])
-
-    return v, in_t, out_t
 
 def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65):
     segments = {}
@@ -311,19 +259,16 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65):
             if len(chain) > 30000:
                 break
 
-        if len(chain) >= 4:
+        if len(chain) >= 6:
             pts = [((p[0] - 1) * 0.5, (p[1] - 1) * 0.5) for p in chain]
-            # 1. Сглаживаем ступеньки пиксельной сетки ДО упрощения
-            pts = chaikin_corner_preserving(pts, iterations=2)
-            # 2. Убираем лишние вершины, оставляя плавную геометрию
+            pts = laplacian_smooth_closed(pts, iterations=2, alpha=0.35)
             pts = simplify_closed_polygon(pts, epsilon)
             if len(pts) >= 3:
-                scaled = [(off_x + px * scale_x, off_y + py * scale_y) for px, py in pts]
-                scaled = straighten_orthogonal_edges(scaled, angle_tol_deg=3.5)
+                scaled = [[round(off_x + px * scale_x, 1), round(off_y + py * scale_y, 1)] for px, py in pts]
                 polygons.append(scaled)
     return polygons
 
-def vectorize_high_quality(img_bytes, grid_size=440, max_colors=14, epsilon=0.65):
+def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
 
     w0, h0 = im.size
@@ -335,7 +280,7 @@ def vectorize_high_quality(img_bytes, grid_size=440, max_colors=14, epsilon=0.65
         im = im.resize((int(w0 * up_scale), int(h0 * up_scale)), Image.Resampling.BICUBIC)
 
     r_ch, g_ch, b_ch, a_ch = im.split()
-    a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=1.2))
+    a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=1.0))
     a_ch = a_ch.point(lambda p: 255 if p >= 145 else 0)
     im = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
 
@@ -375,7 +320,7 @@ def vectorize_high_quality(img_bytes, grid_size=440, max_colors=14, epsilon=0.65
     if not fg_counts:
         return []
 
-    palette = merge_similar_palette(list(fg_counts.items()), dist_sq_thresh=1100)
+    palette = merge_similar_palette(list(fg_counts.items()), dist_sq_thresh=1400)
 
     def nearest_pal_idx(r, g, b):
         best_i, best_d = 0, 9999999
@@ -405,7 +350,7 @@ def vectorize_high_quality(img_bytes, grid_size=440, max_colors=14, epsilon=0.65
     if not used_indices:
         return []
 
-    min_area = max(4, int(gw * gh * 0.0005))
+    min_area = max(6, int(gw * gh * 0.0008))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
         key=lambda item: item[1],
@@ -421,26 +366,26 @@ def vectorize_high_quality(img_bytes, grid_size=440, max_colors=14, epsilon=0.65
     layers_to_build = []
     for layer_order, (c_idx, _) in enumerate(sorted_colors):
         if layer_order == 0:
-            layers_to_build.append((c_idx, all_foreground_mask, False))
+            layers_to_build.append((c_idx, all_foreground_mask))
         else:
             raw_mask = [[1 if grid[y][x] == c_idx else 0 for x in range(gw)] for y in range(gh)]
-            # Расширяем верхний слой на 1px, чтобы он накрыл край нижнего слоя БЕЗ зазора!
-            expanded_mask = dilate_mask_8(raw_mask, gw, gh)
-            layers_to_build.append((c_idx, expanded_mask, True))
+            expanded_mask = dilate_mask_4(raw_mask, gw, gh)
+            layers_to_build.append((c_idx, expanded_mask))
 
-    for c_idx, mask, is_top in reversed(layers_to_build):
+    # Строгие прямые сегменты (i=[0,0], o=[0,0]) полностью исключают "выстрелы" и шипы от кривых Безье
+    for c_idx, mask in reversed(layers_to_build):
         polys = extract_contours(mask, gw, gh, scale_x, scale_y, off_x, off_y, epsilon=epsilon)
         if not polys:
             continue
 
         group_items = []
         for poly in polys:
-            if len(poly) < 3:
+            n = len(poly)
+            if n < 3:
                 continue
-            v, in_t, out_t = compute_bezier_tangents(poly, tension=0.22)
             group_items.append({
                 "ty": "sh",
-                "ks": {"a": 0, "k": {"c": True, "v": v, "i": in_t, "o": out_t}}
+                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": [[0, 0]] * n, "o": [[0, 0]] * n}}
             })
 
         if group_items:
@@ -451,15 +396,6 @@ def vectorize_high_quality(img_bytes, grid_size=440, max_colors=14, epsilon=0.65
                 "c": {"a": 0, "k": color_norm},
                 "o": {"a": 0, "k": 100},
                 "r": 1
-            })
-            # Тонкая обводка (1.5px) тем же цветом сглаживает микро-ступеньки и перекрывает стык
-            group_items.append({
-                "ty": "st",
-                "c": {"a": 0, "k": color_norm},
-                "o": {"a": 0, "k": 100},
-                "w": {"a": 0, "k": 1.6},
-                "lc": 2,
-                "lj": 2
             })
             group_items.append({
                 "ty": "tr",
@@ -703,10 +639,10 @@ def generate_tgs(img_bytes, effect_id):
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
 
     presets = [
-        (440, 14, 0.65),
-        (380, 11, 0.80),
-        (320, 9,  0.95),
-        (260, 7,  1.15),
+        (420, 12, 0.65),
+        (360, 10, 0.80),
+        (300, 8,  0.95),
+        (250, 6,  1.15),
     ]
 
     best_tgs = None
@@ -753,7 +689,7 @@ def generate_tgs(img_bytes, effect_id):
     return best_tgs
 
 # ==========================================
-# 5. TELEGRAM API И МЕНЮ
+# 5. TELEGRAM API И МЕНЮ (МГНОВЕННЫЙ ОТКЛИК КНОПОК)
 # ==========================================
 def tg_request(method, data=None, files=None):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
@@ -811,12 +747,101 @@ def get_menu_text(cat="std"):
         f"🩷 Эмоции — {len(EMOTION_EFFECTS)} шт." + (" (активно)" if cat == "emo" else "")
     )
 
+def handle_update(upd):
+    try:
+        if "message" in upd:
+            msg = upd["message"]
+            uid = msg.get("from", {}).get("id")
+            chat_id = msg["chat"]["id"]
+            if uid not in ALLOWED_USERS:
+                return
+
+            if msg.get("text", "").startswith("/start"):
+                tg_request("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "👋 Отправьте картинку (PNG, WEBP, JPG или SVG), и я сделаю плавный .TGS стикер (60 FPS)."
+                })
+                return
+
+            file_id, is_svg = None, False
+            if "photo" in msg:
+                file_id = msg["photo"][-1]["file_id"]
+            elif "document" in msg:
+                doc = msg["document"]
+                mime, fname = doc.get("mime_type", ""), doc.get("file_name", "").lower()
+                if mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg")):
+                    file_id = doc["file_id"]
+                    is_svg = ("svg" in mime or fname.endswith(".svg"))
+            elif "sticker" in msg and not msg["sticker"].get("is_animated") and not msg["sticker"].get("is_video"):
+                file_id = msg["sticker"]["file_id"]
+
+            if file_id:
+                wait_msg = tg_request("sendMessage", {"chat_id": chat_id, "text": "⏳ Обрабатываю..."})
+                raw_bytes, fpath = download_tg_file(file_id)
+                if is_svg or fpath.lower().endswith(".svg"):
+                    if cairosvg is None:
+                        tg_request("editMessageText", {
+                            "chat_id": chat_id,
+                            "message_id": wait_msg["result"]["message_id"],
+                            "text": "❌ SVG не поддерживается (нет cairosvg). Отправьте PNG или WEBP."
+                        })
+                        return
+                    raw_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
+
+                USER_IMAGES[uid] = raw_bytes
+                tg_request("editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": wait_msg["result"]["message_id"],
+                    "text": get_menu_text("std"),
+                    "reply_markup": build_keyboard("std", 0)
+                })
+
+        elif "callback_query" in upd:
+            cq = upd["callback_query"]
+            uid, cq_id, data = cq["from"]["id"], cq["id"], cq.get("data", "")
+            msg = cq.get("message", {})
+            chat_id, msg_id = msg.get("chat", {}).get("id"), msg.get("message_id")
+
+            if uid not in ALLOWED_USERS:
+                tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⛔ Нет доступа", "show_alert": True})
+                return
+            if data == "noop":
+                tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
+                return
+            if data.startswith("cat:"):
+                _, cat, page_str = data.split(":", 2)
+                tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
+                tg_request("editMessageText", {
+                    "chat_id": chat_id, "message_id": msg_id,
+                    "text": get_menu_text(cat), "reply_markup": build_keyboard(cat, int(page_str))
+                })
+                return
+            if data.startswith("eff:"):
+                eff_id = data.split(":", 1)[1]
+                if uid not in USER_IMAGES:
+                    tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⚠️ Сначала отправьте картинку!", "show_alert": True})
+                    return
+                tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Создаю .TGS стикер..."})
+                tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
+                kb_size = len(tgs_bytes) / 1024.0
+                cat_id, eff_label = ALL_EFFECTS.get(eff_id, ("std", eff_id))
+                cat_badge = "🩷 Эмоция" if cat_id == "emo" else "🔵 Обычный"
+
+                tg_request("sendSticker", data={"chat_id": chat_id}, files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")})
+                tg_request("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"{cat_badge}: {eff_label} ({kb_size:.1f} КБ, 60 FPS)",
+                    "reply_markup": build_keyboard(cat_id, 0)
+                })
+    except Exception as e:
+        print("Update handler error:", e)
+
 def run_bot():
     if not BOT_TOKEN:
         while True:
             time.sleep(60)
     try:
-        tg_request("deleteWebhook", {"drop_pending_updates": False})
+        tg_request("deleteWebhook", {"drop_pending_updates": True})
     except Exception:
         pass
 
@@ -826,95 +851,11 @@ def run_bot():
             updates = tg_request("getUpdates", {"offset": offset, "timeout": 25})
             for upd in updates.get("result", []):
                 offset = upd["update_id"] + 1
-
-                if "message" in upd:
-                    msg = upd["message"]
-                    uid = msg.get("from", {}).get("id")
-                    chat_id = msg["chat"]["id"]
-                    if uid not in ALLOWED_USERS:
-                        continue
-
-                    if msg.get("text", "").startswith("/start"):
-                        tg_request("sendMessage", {
-                            "chat_id": chat_id,
-                            "text": "👋 Отправьте картинку (PNG, WEBP, JPG или SVG), и я сделаю плавный .TGS стикер (60 FPS)."
-                        })
-                        continue
-
-                    file_id, is_svg = None, False
-                    if "photo" in msg:
-                        file_id = msg["photo"][-1]["file_id"]
-                    elif "document" in msg:
-                        doc = msg["document"]
-                        mime, fname = doc.get("mime_type", ""), doc.get("file_name", "").lower()
-                        if mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg")):
-                            file_id = doc["file_id"]
-                            is_svg = ("svg" in mime or fname.endswith(".svg"))
-                    elif "sticker" in msg and not msg["sticker"].get("is_animated") and not msg["sticker"].get("is_video"):
-                        file_id = msg["sticker"]["file_id"]
-
-                    if file_id:
-                        wait_msg = tg_request("sendMessage", {"chat_id": chat_id, "text": "⏳ Обрабатываю..."})
-                        raw_bytes, fpath = download_tg_file(file_id)
-                        if is_svg or fpath.lower().endswith(".svg"):
-                            if cairosvg is None:
-                                tg_request("editMessageText", {
-                                    "chat_id": chat_id,
-                                    "message_id": wait_msg["result"]["message_id"],
-                                    "text": "❌ SVG не поддерживается (нет cairosvg). Отправьте PNG или WEBP."
-                                })
-                                continue
-                            raw_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
-
-                        USER_IMAGES[uid] = raw_bytes
-                        tg_request("editMessageText", {
-                            "chat_id": chat_id,
-                            "message_id": wait_msg["result"]["message_id"],
-                            "text": get_menu_text("std"),
-                            "reply_markup": build_keyboard("std", 0)
-                        })
-
-                elif "callback_query" in upd:
-                    cq = upd["callback_query"]
-                    uid, cq_id, data = cq["from"]["id"], cq["id"], cq.get("data", "")
-                    msg = cq.get("message", {})
-                    chat_id, msg_id = msg.get("chat", {}).get("id"), msg.get("message_id")
-
-                    if uid not in ALLOWED_USERS:
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⛔ Нет доступа", "show_alert": True})
-                        continue
-                    if data == "noop":
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
-                        continue
-                    if data.startswith("cat:"):
-                        _, cat, page_str = data.split(":", 2)
-                        tg_request("editMessageText", {
-                            "chat_id": chat_id, "message_id": msg_id,
-                            "text": get_menu_text(cat), "reply_markup": build_keyboard(cat, int(page_str))
-                        })
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
-                        continue
-                    if data.startswith("eff:"):
-                        eff_id = data.split(":", 1)[1]
-                        if uid not in USER_IMAGES:
-                            tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⚠️ Сначала отправьте картинку!", "show_alert": True})
-                            continue
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Создаю .TGS стикер..."})
-                        tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
-                        kb_size = len(tgs_bytes) / 1024.0
-                        cat_id, eff_label = ALL_EFFECTS.get(eff_id, ("std", eff_id))
-                        cat_badge = "🩷 Эмоция" if cat_id == "emo" else "🔵 Обычный"
-
-                        tg_request("sendSticker", data={"chat_id": chat_id}, files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")})
-                        tg_request("sendMessage", {
-                            "chat_id": chat_id,
-                            "text": f"{cat_badge}: {eff_label} ({kb_size:.1f} КБ, 60 FPS)",
-                            "reply_markup": build_keyboard(cat_id, 0)
-                        })
-
+                # Обрабатываем каждое нажатие в отдельном потоке, чтобы кнопки срабатывали мгновенно с 1-го раза
+                threading.Thread(target=handle_update, args=(upd,), daemon=True).start()
         except Exception as e:
             print("Loop error:", e)
-            time.sleep(2)
+            time.sleep(1)
 
 if __name__ == "__main__":
     run_bot()
