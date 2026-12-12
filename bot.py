@@ -88,16 +88,39 @@ for eid, lbl in EMOTION_EFFECTS:
     ALL_EFFECTS[eid] = ("emo", lbl)
 
 # ==========================================
-# 3. ВЕКТОРИЗАТОР С ЧИСТЫМИ ФОРМАМИ (БЕЗ ВСПЛЕСКОВ И БЕЗ ОБВОДОК)
+# 3. ВЕКТОРИЗАТОР БЕЗ ХРОМАТИЧЕСКИХ АБЕРРАЦИЙ
 # ==========================================
 def snap_pure_color(r, g, b):
     if r > 232 and g > 232 and b > 232:
         return (255, 255, 255)
-    if r < 28 and g < 28 and b < 28:
+    if r < 30 and g < 30 and b < 30:
         return (0, 0, 0)
     return (r, g, b)
 
-def merge_similar_palette(colors_with_counts, dist_sq_thresh=1400):
+def is_transitional_halo(rgb, palette):
+    """Проверяет, является ли цвет rgb смесью (антиалиасингом) двух других цветов из палитры."""
+    r, g, b = rgb
+    n = len(palette)
+    for i in range(n):
+        r1, g1, b1 = palette[i]
+        for j in range(i + 1, n):
+            r2, g2, b2 = palette[j]
+            # Проверяем лежит ли точка rgb на отрезке между c1 и c2 в RGB-пространстве
+            vx, vy, vz = r2 - r1, g2 - g1, b2 - b1
+            len2 = vx * vx + vy * vy + vz * vz
+            if len2 < 2500:
+                continue
+            wx, wy, wz = r - r1, g - g1, b - b1
+            t = (wx * vx + wy * vy + wz * vz) / float(len2)
+            if 0.12 < t < 0.88:
+                px, py, pz = r1 + t * vx, g1 + t * vy, b1 + t * vz
+                dist2 = (r - px) ** 2 + (g - py) ** 2 + (b - pz) ** 2
+                if dist2 < 900:
+                    return True
+    return False
+
+def filter_clean_palette(colors_with_counts, dist_sq_thresh=1400):
+    """Оставляет только чистые опорные цвета и отбрасывает переходные аберрации (ореолы)."""
     clusters = []
     for rgb, cnt in sorted(colors_with_counts, key=lambda x: x[1], reverse=True):
         placed = False
@@ -110,7 +133,16 @@ def merge_similar_palette(colors_with_counts, dist_sq_thresh=1400):
                 break
         if not placed:
             clusters.append({"rgb": rgb, "count": cnt})
-    return [c["rgb"] for c in clusters]
+
+    # Берем сначала самые массовые цвета
+    sorted_cl = sorted(clusters, key=lambda x: x["count"], reverse=True)
+    clean_pal = []
+    for cl in sorted_cl:
+        rgb = cl["rgb"]
+        if len(clean_pal) >= 2 and is_transitional_halo(rgb, clean_pal):
+            continue
+        clean_pal.append(rgb)
+    return clean_pal if clean_pal else [sorted_cl[0]["rgb"]]
 
 def clean_grid_majority(grid, gw, gh, passes=3):
     cur = [row[:] for row in grid]
@@ -137,7 +169,6 @@ def clean_grid_majority(grid, gw, gh, passes=3):
     return cur
 
 def dilate_mask_4(mask, w, h):
-    """Аккуратное перекрытие на 1px только по 4 сторонам (без диагональных выступов)."""
     out = [row[:] for row in mask]
     for y in range(h):
         for x in range(w):
@@ -177,7 +208,6 @@ def simplify_closed_polygon(poly, epsilon):
     return res if len(res) >= 3 else poly
 
 def laplacian_smooth_closed(pts, iterations=2, alpha=0.35):
-    """Мягкое выравнивание микро-зубцов без дробления и без острых всплесков."""
     res = list(pts)
     for _ in range(iterations):
         n = len(res)
@@ -300,9 +330,9 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65
     g_scale = min(grid_size / orig_w, grid_size / orig_h)
     gw, gh = max(24, int(round(orig_w * g_scale))), max(24, int(round(orig_h * g_scale)))
 
-    small = im.resize((gw, gh), Image.Resampling.BILINEAR)
+    # NEAREST исключает появление новых переходных RGB-цветов на стыках при ресайзе!
+    small = im.resize((gw, gh), Image.Resampling.NEAREST)
     _, _, _, sa = small.split()
-    sa = sa.point(lambda p: 255 if p >= 128 else 0)
 
     rgb_clean = small.convert("RGB")
     quantized = rgb_clean.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
@@ -320,7 +350,8 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65
     if not fg_counts:
         return []
 
-    palette = merge_similar_palette(list(fg_counts.items()), dist_sq_thresh=1400)
+    # Отсеиваем паразитные переходные цвета (ореолы антиалиасинга)
+    palette = filter_clean_palette(list(fg_counts.items()), dist_sq_thresh=1400)
 
     def nearest_pal_idx(r, g, b):
         best_i, best_d = 0, 9999999
@@ -350,7 +381,7 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65
     if not used_indices:
         return []
 
-    min_area = max(6, int(gw * gh * 0.0008))
+    min_area = max(6, int(gw * gh * 0.001))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
         key=lambda item: item[1],
@@ -372,7 +403,6 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65
             expanded_mask = dilate_mask_4(raw_mask, gw, gh)
             layers_to_build.append((c_idx, expanded_mask))
 
-    # Строгие прямые сегменты (i=[0,0], o=[0,0]) полностью исключают "выстрелы" и шипы от кривых Безье
     for c_idx, mask in reversed(layers_to_build):
         polys = extract_contours(mask, gw, gh, scale_x, scale_y, off_x, off_y, epsilon=epsilon)
         if not polys:
@@ -689,7 +719,7 @@ def generate_tgs(img_bytes, effect_id):
     return best_tgs
 
 # ==========================================
-# 5. TELEGRAM API И МЕНЮ (МГНОВЕННЫЙ ОТКЛИК КНОПОК)
+# 5. TELEGRAM API И МЕНЮ
 # ==========================================
 def tg_request(method, data=None, files=None):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
@@ -851,7 +881,6 @@ def run_bot():
             updates = tg_request("getUpdates", {"offset": offset, "timeout": 25})
             for upd in updates.get("result", []):
                 offset = upd["update_id"] + 1
-                # Обрабатываем каждое нажатие в отдельном потоке, чтобы кнопки срабатывали мгновенно с 1-го раза
                 threading.Thread(target=handle_update, args=(upd,), daemon=True).start()
         except Exception as e:
             print("Loop error:", e)
