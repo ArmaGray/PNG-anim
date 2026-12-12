@@ -256,11 +256,9 @@ def remove_solid_background_if_needed(img: Image.Image) -> Image.Image:
     arr = np.array(rgba, dtype=np.uint8)
     alpha = arr[:, :, 3]
 
-    # Если уже есть прозрачность — чистим цветную бахрому по полупрозрачным краям
     if np.mean(alpha < 240) > 0.03:
         fg = alpha >= 160
         if np.any(fg):
-            # Деконтаминация граничных пикселей от цвета фона
             rgb = arr[:, :, :3].copy()
             kernel = np.ones((3, 3), np.uint8)
             dilated_rgb = cv2.dilate(rgb, kernel, iterations=1)
@@ -298,7 +296,6 @@ def remove_solid_background_if_needed(img: Image.Image) -> Image.Image:
             bg_mask[temp == 128] = 255
 
     fg_alpha = 255 - bg_mask
-    # Убираем 1px ореол цвета фона по границе выреза
     eroded_fg = cv2.erode(fg_alpha, np.ones((3, 3), np.uint8), iterations=1)
     rim = (fg_alpha > 0) & (eroded_fg == 0)
     if np.any(rim):
@@ -355,9 +352,14 @@ def parse_motion_params(settings: UserSettings) -> dict:
         if any(w in text for w in ["кача", "маятник", "наклон", "влево", "вправо"]):
             params["rot"] = 14.0 * amp_mult
             params["dx"] = 18.0 * amp_mult
-        if any(w in text for w in ["пульс", "сердц", "увелич", "дыш"]):
-            params["sx"] = 10.0 * amp_mult
-            params["sy"] = 10.0 * amp_mult
+        if any(w in text for w in ["пульс", "сердц", "увелич", "дыш", "вспуч"]):
+            params["sx"] = 12.0 * amp_mult
+            params["sy"] = 12.0 * amp_mult
+        if any(w in text for w in ["волн"]):
+            params["dx"] = 18.0 * amp_mult
+            params["dy"] = 14.0 * amp_mult
+            params["rot"] = 8.0 * amp_mult
+            params["phase_shift"] = True
         if any(w in text for w in ["крут", "вращ", "оборот", "360"]):
             params["spin"] = True
         if any(w in text for w in ["дрож", "вибр", "тряс", "зл"]):
@@ -510,7 +512,6 @@ def fit_catmull_rom_bezier(pts: np.ndarray, closed: bool = True, tension: float 
         sharp = False
         if l1 > 1e-4 and l2 > 1e-4:
             cos_ang = np.clip(np.dot(v1, v2) / (l1 * l2), -1.0, 1.0)
-            # Сохраняем острые углы и мелкие детали (порог 0.62 вместо 0.45)
             if cos_ang < 0.62:
                 sharp = True
 
@@ -534,10 +535,6 @@ def build_vector_shapes(
     eps_factor: float = 0.0011,
     max_dim: int = 512,
 ) -> List[dict]:
-    """
-    Высокоточная векторизация в 512x512 с сохранением внутренних вырезов (отверстий)
-    через иерархию контуров RETR_TREE и правило заливки Even-Odd (r=2).
-    """
     w, h = img.size
     scale = min(1.0, max_dim / max(w, h))
     if scale < 1.0:
@@ -555,7 +552,6 @@ def build_vector_shapes(
     unique_cols = np.unique(fg_pixels.reshape(-1, 3), axis=0)
     k = min(num_colors, max(2, len(unique_cols)))
 
-    # Кластеризация в цветовом пространстве Lab для точного сохранения оттенков и акцентов
     fg_bgr = arr[:, :, :3][:, :, ::-1]
     fg_lab = cv2.cvtColor(fg_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     lab_samples = fg_lab[fg_mask]
@@ -568,7 +564,6 @@ def build_vector_shapes(
     label_map = np.full(alpha.shape, -1, dtype=np.int32)
     label_map[fg_mask] = labels.flatten()
 
-    # Вычисляем точный медианный RGB для каждого кластера (без искажений усреднения)
     cluster_rgb = {}
     counts = []
     for idx in range(k):
@@ -579,7 +574,6 @@ def build_vector_shapes(
             cluster_rgb[idx] = [int(round(c)) for c in med]
             counts.append((idx, cnt))
 
-    # Сортируем от крупных фоновых пятен к мелким деталям (глаза, блики, контуры поверх)
     counts.sort(key=lambda x: x[1], reverse=True)
 
     sx = target_w / work.width
@@ -592,8 +586,6 @@ def build_vector_shapes(
             continue
 
         mask = np.where(label_map == cluster_idx, 255, 0).astype(np.uint8)
-
-        # RETR_TREE строит дерево вложенности, чтобы внутренние дырки вырезались, а не закрашивались
         contours, hierarchy = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_TC89_KCOS)
         if not contours or hierarchy is None:
             continue
@@ -601,7 +593,6 @@ def build_vector_shapes(
         hier = hierarchy[0]
         r, g, b = cluster_rgb[cluster_idx]
 
-        # Определяем глубину вложенности каждого контура (четная = заливка, нечетная = вырез)
         depths = [0] * len(contours)
         for i in range(len(contours)):
             d = 0
@@ -611,7 +602,6 @@ def build_vector_shapes(
                 parent = hier[parent][3]
             depths[i] = d
 
-        # Собираем компоненты верхнего уровня и их непосредственные отверстия (глубина + 1)
         shape_items = []
         for i, cnt in enumerate(contours):
             area = cv2.contourArea(cnt)
@@ -650,7 +640,7 @@ def build_vector_shapes(
             "ty": "fl",
             "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
             "o": {"a": 0, "k": 100},
-            "r": 2,  # Even-Odd fill rule: внутренние контуры гарантированно создают прозрачные вырезы
+            "r": 2,
         })
         shape_items.append({
             "ty": "tr",
@@ -660,8 +650,6 @@ def build_vector_shapes(
             "r": {"a": 0, "k": 0},
             "o": {"a": 0, "k": 100},
         })
-        # В Lottie первый элемент массива shapes рисуется поверх последующих,
-        # поэтому более мелкие детали (в конце отсортированного списка) вставляем в начало groups
         groups.insert(0, {"ty": "gr", "it": shape_items})
 
     return groups
@@ -885,9 +873,25 @@ def pack_tgs_under_limit(img: Image.Image, settings: UserSettings) -> bytes:
     return tgs
 
 
-async def send_tgs_as_sticker(message: Message, tgs_bytes: bytes):
-    sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
-    await message.answer_sticker(sticker=sticker_file)
+async def send_tgs_as_sticker(bot: Bot, chat_id: int, tgs_bytes: bytes):
+    """
+    Отправляет .tgs строго как анимированный стикер через прямой вызов Bot API sendSticker,
+    чтобы Telegram никогда не превращал его в обычный документ (File).
+    """
+    form = aiohttp.FormData()
+    form.add_field("chat_id", str(chat_id))
+    form.add_field(
+        "sticker",
+        tgs_bytes,
+        filename="sticker.tgs",
+        content_type="application/x-tgsticker",
+    )
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendSticker"
+    async with aiohttp.ClientSession() as session:
+        async with session.post(url, data=form, timeout=30) as resp:
+            res = await resp.json()
+            if not res.get("ok"):
+                raise RuntimeError(f"Telegram sendSticker error: {res}")
 
 
 router = Router()
@@ -980,7 +984,7 @@ async def handle_photo(message: Message, bot: Bot):
         img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
         tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
-        await send_tgs_as_sticker(message, tgs_bytes)
+        await send_tgs_as_sticker(bot, message.chat.id, tgs_bytes)
     except Exception as exc:
         logger.exception("Error processing photo")
         await message.answer(f"❌ Ошибка при создании стикера: {exc}")
@@ -1003,7 +1007,7 @@ async def handle_sticker(message: Message, bot: Bot):
         img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
         tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
-        await send_tgs_as_sticker(message, tgs_bytes)
+        await send_tgs_as_sticker(bot, message.chat.id, tgs_bytes)
     except Exception as exc:
         logger.exception("Error processing sticker")
         await message.answer(f"❌ Ошибка при обработке стикера: {exc}")
@@ -1084,7 +1088,7 @@ async def handle_document(message: Message, bot: Bot):
             img = Image.open(io.BytesIO(buf.getvalue())).convert("RGBA")
 
             tgs_bytes = await asyncio.to_thread(pack_tgs_under_limit, img, settings)
-            await send_tgs_as_sticker(message, tgs_bytes)
+            await send_tgs_as_sticker(bot, message.chat.id, tgs_bytes)
         except Exception as exc:
             logger.exception("Error processing document image")
             await message.answer(f"❌ Ошибка при создании стикера: {exc}")
