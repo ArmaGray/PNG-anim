@@ -51,6 +51,7 @@ if env_users:
             DEFAULT_ALLOWED.add(int(uid.strip()))
 
 ALLOWED_USERS = DEFAULT_ALLOWED
+# Храним кортеж ("raster", bytes) или ("lottie", dict)
 USER_IMAGES = {}
 
 STANDARD_EFFECTS = [
@@ -88,61 +89,59 @@ for eid, lbl in EMOTION_EFFECTS:
     ALL_EFFECTS[eid] = ("emo", lbl)
 
 # ==========================================
-# 3. ВЕКТОРИЗАТОР БЕЗ ХРОМАТИЧЕСКИХ АБЕРРАЦИЙ
+# 3. УНИВЕРСАЛЬНЫЙ ВЕКТОРИЗАТОР (ЯДРА ЦВЕТОВ + СГЛАЖИВАНИЕ)
 # ==========================================
-def snap_pure_color(r, g, b):
-    if r > 232 and g > 232 and b > 232:
-        return (255, 255, 255)
-    if r < 30 and g < 30 and b < 30:
-        return (0, 0, 0)
-    return (r, g, b)
-
-def is_transitional_halo(rgb, palette):
-    """Проверяет, является ли цвет rgb смесью (антиалиасингом) двух других цветов из палитры."""
+def is_transitional_mix(rgb, core_palette):
+    """Проверяет, является ли цвет rgb промежуточной смесью двух любых основных цветов палитры."""
     r, g, b = rgb
-    n = len(palette)
+    n = len(core_palette)
     for i in range(n):
-        r1, g1, b1 = palette[i]
+        r1, g1, b1 = core_palette[i]
         for j in range(i + 1, n):
-            r2, g2, b2 = palette[j]
-            # Проверяем лежит ли точка rgb на отрезке между c1 и c2 в RGB-пространстве
+            r2, g2, b2 = core_palette[j]
             vx, vy, vz = r2 - r1, g2 - g1, b2 - b1
             len2 = vx * vx + vy * vy + vz * vz
-            if len2 < 2500:
+            if len2 < 2000:
                 continue
             wx, wy, wz = r - r1, g - g1, b - b1
             t = (wx * vx + wy * vy + wz * vz) / float(len2)
-            if 0.12 < t < 0.88:
+            if 0.08 < t < 0.92:
                 px, py, pz = r1 + t * vx, g1 + t * vy, b1 + t * vz
                 dist2 = (r - px) ** 2 + (g - py) ** 2 + (b - pz) ** 2
-                if dist2 < 900:
+                if dist2 < 1200:
                     return True
     return False
 
-def filter_clean_palette(colors_with_counts, dist_sq_thresh=1400):
-    """Оставляет только чистые опорные цвета и отбрасывает переходные аберрации (ореолы)."""
+def extract_core_palette(core_counts, dist_sq_thresh=1600):
+    """Выявляет только чистые основные цвета из ядра объектов, отбрасывая переходные оттенки."""
     clusters = []
-    for rgb, cnt in sorted(colors_with_counts, key=lambda x: x[1], reverse=True):
+    for rgb, cnt in sorted(core_counts.items(), key=lambda x: x[1], reverse=True):
         placed = False
         for cl in clusters:
             cr, cg, cb = cl["rgb"]
             d2 = (rgb[0] - cr) ** 2 + (rgb[1] - cg) ** 2 + (rgb[2] - cb) ** 2
             if d2 <= dist_sq_thresh:
-                cl["count"] += cnt
+                # Взвешенное среднее для точного основного оттенка
+                tot = cl["count"] + cnt
+                cl["rgb"] = (
+                    int(round((cr * cl["count"] + rgb[0] * cnt) / tot)),
+                    int(round((cg * cl["count"] + rgb[1] * cnt) / tot)),
+                    int(round((cb * cl["count"] + rgb[2] * cnt) / tot)),
+                )
+                cl["count"] = tot
                 placed = True
                 break
         if not placed:
             clusters.append({"rgb": rgb, "count": cnt})
 
-    # Берем сначала самые массовые цвета
     sorted_cl = sorted(clusters, key=lambda x: x["count"], reverse=True)
-    clean_pal = []
+    core_pal = []
     for cl in sorted_cl:
         rgb = cl["rgb"]
-        if len(clean_pal) >= 2 and is_transitional_halo(rgb, clean_pal):
+        if len(core_pal) >= 2 and is_transitional_mix(rgb, core_pal):
             continue
-        clean_pal.append(rgb)
-    return clean_pal if clean_pal else [sorted_cl[0]["rgb"]]
+        core_pal.append(rgb)
+    return core_pal if core_pal else [sorted_cl[0]["rgb"]]
 
 def clean_grid_majority(grid, gw, gh, passes=3):
     cur = [row[:] for row in grid]
@@ -207,7 +206,7 @@ def simplify_closed_polygon(poly, epsilon):
     res = p1[:-1] + p2[:-1]
     return res if len(res) >= 3 else poly
 
-def laplacian_smooth_closed(pts, iterations=2, alpha=0.35):
+def laplacian_smooth_closed(pts, iterations=3, alpha=0.40):
     res = list(pts)
     for _ in range(iterations):
         n = len(res)
@@ -226,7 +225,7 @@ def laplacian_smooth_closed(pts, iterations=2, alpha=0.35):
             is_corner = False
             if l1 > 0 and l2 > 0:
                 cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cos_a < 0.25:
+                if cos_a < 0.20:
                     is_corner = True
 
             if is_corner:
@@ -291,14 +290,14 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65):
 
         if len(chain) >= 6:
             pts = [((p[0] - 1) * 0.5, (p[1] - 1) * 0.5) for p in chain]
-            pts = laplacian_smooth_closed(pts, iterations=2, alpha=0.35)
+            pts = laplacian_smooth_closed(pts, iterations=3, alpha=0.40)
             pts = simplify_closed_polygon(pts, epsilon)
             if len(pts) >= 3:
                 scaled = [[round(off_x + px * scale_x, 1), round(off_y + py * scale_y, 1)] for px, py in pts]
                 polygons.append(scaled)
     return polygons
 
-def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65):
+def vectorize_high_quality(img_bytes, grid_size=420, max_colors=16, epsilon=0.65):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
 
     w0, h0 = im.size
@@ -330,7 +329,6 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65
     g_scale = min(grid_size / orig_w, grid_size / orig_h)
     gw, gh = max(24, int(round(orig_w * g_scale))), max(24, int(round(orig_h * g_scale)))
 
-    # NEAREST исключает появление новых переходных RGB-цветов на стыках при ресайзе!
     small = im.resize((gw, gh), Image.Resampling.NEAREST)
     _, _, _, sa = small.split()
 
@@ -340,18 +338,32 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.65
     q_pixels = list(quantized.getdata())
     a_pixels = list(sa.getdata())
 
-    fg_counts = {}
-    for idx_p in range(gw * gh):
-        if a_pixels[idx_p] >= 128:
+    # 1. Находим "ядерные" (однородные) пиксели: пиксели, окруженные тем же цветом со всех 4 сторон.
+    # Переходные градиенты и обводки на стыках двух цветов НИКОГДА не бывают однородными ядрами!
+    core_counts = {}
+    all_counts = {}
+    for y in range(gh):
+        for x in range(gw):
+            idx_p = y * gw + x
+            if a_pixels[idx_p] < 128:
+                continue
             c_idx = q_pixels[idx_p]
-            rgb = snap_pure_color(pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
-            fg_counts[rgb] = fg_counts.get(rgb, 0) + 1
+            rgb = (pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
+            all_counts[rgb] = all_counts.get(rgb, 0) + 1
 
-    if not fg_counts:
+            if 0 < x < gw - 1 and 0 < y < gh - 1:
+                if (a_pixels[(y - 1) * gw + x] >= 128 and q_pixels[(y - 1) * gw + x] == c_idx and
+                    a_pixels[(y + 1) * gw + x] >= 128 and q_pixels[(y + 1) * gw + x] == c_idx and
+                    a_pixels[y * gw + (x - 1)] >= 128 and q_pixels[y * gw + (x - 1)] == c_idx and
+                    a_pixels[y * gw + (x + 1)] >= 128 and q_pixels[y * gw + (x + 1)] == c_idx):
+                    core_counts[rgb] = core_counts.get(rgb, 0) + 1
+
+    base_counts = core_counts if core_counts else all_counts
+    if not base_counts:
         return []
 
-    # Отсеиваем паразитные переходные цвета (ореолы антиалиасинга)
-    palette = filter_clean_palette(list(fg_counts.items()), dist_sq_thresh=1400)
+    # 2. Строим палитру только из основных цветов и приравниваем все средние оттенки к ближайшему основному
+    palette = extract_core_palette(base_counts, dist_sq_thresh=1600)
 
     def nearest_pal_idx(r, g, b):
         best_i, best_d = 0, 9999999
@@ -664,20 +676,83 @@ def build_keyframes(effect_id, total_frames=120):
     op_kf[-1] = {"t": total_frames, "s": op_kf[0]["s"]}
     return pos_kf, scale_kf, rot_kf, op_kf
 
-def generate_tgs(img_bytes, effect_id):
+def wrap_lottie_with_effect(base_lottie, effect_id):
+    """Оборачивает готовый Lottie JSON в корневой слой-контроллер и применяет выбранную анимацию."""
+    total_frames = 120
+    pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
+
+    orig_w = float(base_lottie.get("w", 512) or 512)
+    orig_h = float(base_lottie.get("h", 512) or 512)
+    fit_scale = min(468.0 / orig_w, 468.0 / orig_h) * 100.0
+
+    ctrl_ind = 99999
+    orig_layers = json.loads(json.dumps(base_lottie.get("layers", [])))
+    for lyr in orig_layers:
+        if "parent" not in lyr:
+            lyr["parent"] = ctrl_ind
+        lyr["ip"] = 0
+        lyr["op"] = total_frames
+
+    ctrl_layer = {
+        "ddd": 0,
+        "ind": ctrl_ind,
+        "ty": 3,
+        "nm": "anim_controller",
+        "sr": 1,
+        "ks": {
+            "o": {"a": 1, "k": op_kf},
+            "r": {"a": 1, "k": rot_kf},
+            "p": {"a": 1, "k": pos_kf},
+            "a": {"a": 0, "k": [round(orig_w / 2.0, 1), round(orig_h / 2.0, 1)]},
+            "s": {
+                "a": 1,
+                "k": [
+                    {**kf, "s": [round(kf["s"][0] * fit_scale / 100.0, 1), round(kf["s"][1] * fit_scale / 100.0, 1)]}
+                    for kf in scale_kf
+                ]
+            }
+        },
+        "ao": 0,
+        "ip": 0,
+        "op": total_frames,
+        "st": 0,
+        "bm": 0
+    }
+
+    out_lottie = {
+        "tgs": 1,
+        "v": "5.7.4",
+        "fr": 60,
+        "ip": 0,
+        "op": total_frames,
+        "w": 512,
+        "h": 512,
+        "nm": "sticker",
+        "ddd": 0,
+        "assets": base_lottie.get("assets", []),
+        "layers": [ctrl_layer] + orig_layers
+    }
+    raw = json.dumps(out_lottie, separators=(",", ":")).encode("utf-8")
+    return gzip.compress(raw, compresslevel=9)
+
+def generate_tgs(source_entry, effect_id):
+    src_type, payload = source_entry
+    if src_type == "lottie":
+        return wrap_lottie_with_effect(payload, effect_id)
+
     total_frames = 120
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
 
     presets = [
-        (420, 12, 0.65),
-        (360, 10, 0.80),
-        (300, 8,  0.95),
-        (250, 6,  1.15),
+        (420, 16, 0.65),
+        (360, 12, 0.80),
+        (300, 10, 0.95),
+        (250, 8,  1.15),
     ]
 
     best_tgs = None
     for grid_sz, max_c, eps in presets:
-        shapes = vectorize_high_quality(img_bytes, grid_size=grid_sz, max_colors=max_c, epsilon=eps)
+        shapes = vectorize_high_quality(payload, grid_size=grid_sz, max_colors=max_c, epsilon=eps)
         lottie = {
             "tgs": 1,
             "v": "5.7.4",
@@ -789,36 +864,57 @@ def handle_update(upd):
             if msg.get("text", "").startswith("/start"):
                 tg_request("sendMessage", {
                     "chat_id": chat_id,
-                    "text": "👋 Отправьте картинку (PNG, WEBP, JPG или SVG), и я сделаю плавный .TGS стикер (60 FPS)."
+                    "text": "👋 Отправьте PNG, WEBP, JPG, SVG, JSON (Lottie) или .TGS стикер — я применю к нему любую из 70 анимаций (60 FPS)."
                 })
                 return
 
-            file_id, is_svg = None, False
+            file_id, mode = None, None
             if "photo" in msg:
                 file_id = msg["photo"][-1]["file_id"]
+                mode = "raster"
             elif "document" in msg:
                 doc = msg["document"]
-                mime, fname = doc.get("mime_type", ""), doc.get("file_name", "").lower()
-                if mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg")):
-                    file_id = doc["file_id"]
-                    is_svg = ("svg" in mime or fname.endswith(".svg"))
-            elif "sticker" in msg and not msg["sticker"].get("is_animated") and not msg["sticker"].get("is_video"):
-                file_id = msg["sticker"]["file_id"]
+                mime = doc.get("mime_type", "").lower()
+                fname = doc.get("file_name", "").lower()
+                if fname.endswith(".json") or "json" in mime:
+                    file_id, mode = doc["file_id"], "json"
+                elif fname.endswith(".tgs") or "tgsticker" in mime:
+                    file_id, mode = doc["file_id"], "tgs"
+                elif fname.endswith(".svg") or "svg" in mime:
+                    file_id, mode = doc["file_id"], "svg"
+                elif mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    file_id, mode = doc["file_id"], "raster"
+            elif "sticker" in msg:
+                stk = msg["sticker"]
+                if stk.get("is_animated"):
+                    file_id, mode = stk["file_id"], "tgs"
+                elif not stk.get("is_video"):
+                    file_id, mode = stk["file_id"], "raster"
 
             if file_id:
                 wait_msg = tg_request("sendMessage", {"chat_id": chat_id, "text": "⏳ Обрабатываю..."})
                 raw_bytes, fpath = download_tg_file(file_id)
-                if is_svg or fpath.lower().endswith(".svg"):
+                fpath_l = fpath.lower()
+
+                if mode == "json" or fpath_l.endswith(".json"):
+                    lottie_obj = json.loads(raw_bytes.decode("utf-8"))
+                    USER_IMAGES[uid] = ("lottie", lottie_obj)
+                elif mode == "tgs" or fpath_l.endswith(".tgs"):
+                    lottie_obj = json.loads(gzip.decompress(raw_bytes).decode("utf-8"))
+                    USER_IMAGES[uid] = ("lottie", lottie_obj)
+                elif mode == "svg" or fpath_l.endswith(".svg"):
                     if cairosvg is None:
                         tg_request("editMessageText", {
                             "chat_id": chat_id,
                             "message_id": wait_msg["result"]["message_id"],
-                            "text": "❌ SVG не поддерживается (нет cairosvg). Отправьте PNG или WEBP."
+                            "text": "❌ SVG не поддерживается на сервере (нет cairosvg). Отправьте PNG или JSON."
                         })
                         return
-                    raw_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
+                    png_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
+                    USER_IMAGES[uid] = ("raster", png_bytes)
+                else:
+                    USER_IMAGES[uid] = ("raster", raw_bytes)
 
-                USER_IMAGES[uid] = raw_bytes
                 tg_request("editMessageText", {
                     "chat_id": chat_id,
                     "message_id": wait_msg["result"]["message_id"],
