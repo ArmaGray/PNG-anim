@@ -51,7 +51,6 @@ if env_users:
             DEFAULT_ALLOWED.add(int(uid.strip()))
 
 ALLOWED_USERS = DEFAULT_ALLOWED
-# Храним кортеж ("raster", bytes) или ("lottie", dict)
 USER_IMAGES = {}
 
 STANDARD_EFFECTS = [
@@ -89,10 +88,9 @@ for eid, lbl in EMOTION_EFFECTS:
     ALL_EFFECTS[eid] = ("emo", lbl)
 
 # ==========================================
-# 3. УНИВЕРСАЛЬНЫЙ ВЕКТОРИЗАТОР (ЯДРА ЦВЕТОВ + СГЛАЖИВАНИЕ)
+# 3. УНИВЕРСАЛЬНЫЙ ВЕКТОРИЗАТОР (ЯДРА ЦВЕТОВ + ГЛАДКИЕ КОСЫЕ ЛИНИИ)
 # ==========================================
 def is_transitional_mix(rgb, core_palette):
-    """Проверяет, является ли цвет rgb промежуточной смесью двух любых основных цветов палитры."""
     r, g, b = rgb
     n = len(core_palette)
     for i in range(n):
@@ -101,19 +99,18 @@ def is_transitional_mix(rgb, core_palette):
             r2, g2, b2 = core_palette[j]
             vx, vy, vz = r2 - r1, g2 - g1, b2 - b1
             len2 = vx * vx + vy * vy + vz * vz
-            if len2 < 2000:
+            if len2 < 1800:
                 continue
             wx, wy, wz = r - r1, g - g1, b - b1
             t = (wx * vx + wy * vy + wz * vz) / float(len2)
-            if 0.08 < t < 0.92:
+            if 0.05 < t < 0.95:
                 px, py, pz = r1 + t * vx, g1 + t * vy, b1 + t * vz
                 dist2 = (r - px) ** 2 + (g - py) ** 2 + (b - pz) ** 2
-                if dist2 < 1200:
+                if dist2 < 1600:
                     return True
     return False
 
-def extract_core_palette(core_counts, dist_sq_thresh=1600):
-    """Выявляет только чистые основные цвета из ядра объектов, отбрасывая переходные оттенки."""
+def extract_core_palette(core_counts, dist_sq_thresh=1800):
     clusters = []
     for rgb, cnt in sorted(core_counts.items(), key=lambda x: x[1], reverse=True):
         placed = False
@@ -121,7 +118,6 @@ def extract_core_palette(core_counts, dist_sq_thresh=1600):
             cr, cg, cb = cl["rgb"]
             d2 = (rgb[0] - cr) ** 2 + (rgb[1] - cg) ** 2 + (rgb[2] - cb) ** 2
             if d2 <= dist_sq_thresh:
-                # Взвешенное среднее для точного основного оттенка
                 tot = cl["count"] + cnt
                 cl["rgb"] = (
                     int(round((cr * cl["count"] + rgb[0] * cnt) / tot)),
@@ -143,7 +139,7 @@ def extract_core_palette(core_counts, dist_sq_thresh=1600):
         core_pal.append(rgb)
     return core_pal if core_pal else [sorted_cl[0]["rgb"]]
 
-def clean_grid_majority(grid, gw, gh, passes=3):
+def clean_grid_majority(grid, gw, gh, passes=4):
     cur = [row[:] for row in grid]
     for _ in range(passes):
         nxt = [row[:] for row in cur]
@@ -206,7 +202,8 @@ def simplify_closed_polygon(poly, epsilon):
     res = p1[:-1] + p2[:-1]
     return res if len(res) >= 3 else poly
 
-def laplacian_smooth_closed(pts, iterations=3, alpha=0.40):
+def laplacian_smooth_closed(pts, iterations=6, alpha=0.45):
+    """Усиленное сглаживание (6 проходов) для выравнивания ступенек на косых линиях."""
     res = list(pts)
     for _ in range(iterations):
         n = len(res)
@@ -225,7 +222,7 @@ def laplacian_smooth_closed(pts, iterations=3, alpha=0.40):
             is_corner = False
             if l1 > 0 and l2 > 0:
                 cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cos_a < 0.20:
+                if cos_a < 0.15:
                     is_corner = True
 
             if is_corner:
@@ -237,7 +234,7 @@ def laplacian_smooth_closed(pts, iterations=3, alpha=0.40):
         res = nxt
     return res
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.80):
     segments = {}
     def add_seg(p1, p2):
         if p1 != p2:
@@ -290,14 +287,14 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65):
 
         if len(chain) >= 6:
             pts = [((p[0] - 1) * 0.5, (p[1] - 1) * 0.5) for p in chain]
-            pts = laplacian_smooth_closed(pts, iterations=3, alpha=0.40)
+            pts = laplacian_smooth_closed(pts, iterations=6, alpha=0.45)
             pts = simplify_closed_polygon(pts, epsilon)
             if len(pts) >= 3:
                 scaled = [[round(off_x + px * scale_x, 1), round(off_y + py * scale_y, 1)] for px, py in pts]
                 polygons.append(scaled)
     return polygons
 
-def vectorize_high_quality(img_bytes, grid_size=420, max_colors=16, epsilon=0.65):
+def vectorize_high_quality(img_bytes, grid_size=440, max_colors=16, epsilon=0.80):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
 
     w0, h0 = im.size
@@ -338,8 +335,7 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=16, epsilon=0.65
     q_pixels = list(quantized.getdata())
     a_pixels = list(sa.getdata())
 
-    # 1. Находим "ядерные" (однородные) пиксели: пиксели, окруженные тем же цветом со всех 4 сторон.
-    # Переходные градиенты и обводки на стыках двух цветов НИКОГДА не бывают однородными ядрами!
+    # 5x5 однородное ядро (25 пикселей одного цвета) — гарантированно исключает любые пограничные ореолы
     core_counts = {}
     all_counts = {}
     for y in range(gh):
@@ -351,19 +347,24 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=16, epsilon=0.65
             rgb = (pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
 
-            if 0 < x < gw - 1 and 0 < y < gh - 1:
-                if (a_pixels[(y - 1) * gw + x] >= 128 and q_pixels[(y - 1) * gw + x] == c_idx and
-                    a_pixels[(y + 1) * gw + x] >= 128 and q_pixels[(y + 1) * gw + x] == c_idx and
-                    a_pixels[y * gw + (x - 1)] >= 128 and q_pixels[y * gw + (x - 1)] == c_idx and
-                    a_pixels[y * gw + (x + 1)] >= 128 and q_pixels[y * gw + (x + 1)] == c_idx):
+            if 1 < x < gw - 2 and 1 < y < gh - 2:
+                is_core = True
+                for dy in (-2, -1, 0, 1, 2):
+                    for dx in (-2, -1, 0, 1, 2):
+                        p_idx = (y + dy) * gw + (x + dx)
+                        if a_pixels[p_idx] < 128 or q_pixels[p_idx] != c_idx:
+                            is_core = False
+                            break
+                    if not is_core:
+                        break
+                if is_core:
                     core_counts[rgb] = core_counts.get(rgb, 0) + 1
 
     base_counts = core_counts if core_counts else all_counts
     if not base_counts:
         return []
 
-    # 2. Строим палитру только из основных цветов и приравниваем все средние оттенки к ближайшему основному
-    palette = extract_core_palette(base_counts, dist_sq_thresh=1600)
+    palette = extract_core_palette(base_counts, dist_sq_thresh=1800)
 
     def nearest_pal_idx(r, g, b):
         best_i, best_d = 0, 9999999
@@ -381,7 +382,7 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=16, epsilon=0.65
                 c_idx = q_pixels[idx_p]
                 grid[y][x] = nearest_pal_idx(pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
 
-    grid = clean_grid_majority(grid, gw, gh, passes=3)
+    grid = clean_grid_majority(grid, gw, gh, passes=4)
 
     used_indices = {}
     for y in range(gh):
@@ -393,7 +394,7 @@ def vectorize_high_quality(img_bytes, grid_size=420, max_colors=16, epsilon=0.65
     if not used_indices:
         return []
 
-    min_area = max(6, int(gw * gh * 0.001))
+    min_area = max(8, int(gw * gh * 0.0012))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
         key=lambda item: item[1],
@@ -677,7 +678,7 @@ def build_keyframes(effect_id, total_frames=120):
     return pos_kf, scale_kf, rot_kf, op_kf
 
 def wrap_lottie_with_effect(base_lottie, effect_id):
-    """Оборачивает готовый Lottie JSON в корневой слой-контроллер и применяет выбранную анимацию."""
+    """Оборачивает готовый Lottie JSON в единый контроллер без двоения слоев и без перекрытия кадров."""
     total_frames = 120
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
 
@@ -685,13 +686,29 @@ def wrap_lottie_with_effect(base_lottie, effect_id):
     orig_h = float(base_lottie.get("h", 512) or 512)
     fit_scale = min(468.0 / orig_w, 468.0 / orig_h) * 100.0
 
-    ctrl_ind = 99999
     orig_layers = json.loads(json.dumps(base_lottie.get("layers", [])))
+    used_inds = {lyr.get("ind") for lyr in orig_layers if isinstance(lyr.get("ind"), int)}
+    ctrl_ind = (max(used_inds) + 1) if used_inds else 99999
+
+    # Находим все родительские индексы, чтобы не трогать слои-маски/направляющие
+    parent_refs = {lyr.get("parent") for lyr in orig_layers if isinstance(lyr.get("parent"), int)}
+
     for lyr in orig_layers:
-        if "parent" not in lyr:
+        # Привязываем к контроллеру только корневые слои (у которых нет своего parent)
+        if "parent" not in lyr or lyr["parent"] is None:
             lyr["parent"] = ctrl_ind
-        lyr["ip"] = 0
-        lyr["op"] = total_frames
+
+        # Если сам JSON был статичным (или длился меньше 120 кадров), растягиваем его на все 120 кадров,
+        # но сохраняем внутреннюю последовательность появления слоев (если это анимация в несколько шагов)
+        ip = lyr.get("ip", 0)
+        op = lyr.get("op", total_frames)
+        orig_op = float(base_lottie.get("op", total_frames) or total_frames)
+        if orig_op > 0 and orig_op != total_frames:
+            scale_t = total_frames / orig_op
+            lyr["ip"] = round(ip * scale_t, 2)
+            lyr["op"] = round(op * scale_t, 2)
+            if "st" in lyr:
+                lyr["st"] = round(lyr["st"] * scale_t, 2)
 
     ctrl_layer = {
         "ddd": 0,
@@ -744,10 +761,10 @@ def generate_tgs(source_entry, effect_id):
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
 
     presets = [
-        (420, 16, 0.65),
-        (360, 12, 0.80),
-        (300, 10, 0.95),
-        (250, 8,  1.15),
+        (440, 16, 0.80),
+        (380, 12, 0.95),
+        (320, 10, 1.10),
+        (260, 8,  1.25),
     ]
 
     best_tgs = None
