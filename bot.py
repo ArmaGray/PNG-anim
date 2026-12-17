@@ -94,20 +94,23 @@ def extract_custom_emoji_file_id(msg):
     return None, None
 
 
-def build_keyboard(cat="std", page=0):
+def build_keyboard(cat="std", page=0, is_animated_src=False):
     effects_list = EMOTION_EFFECTS if cat == "emo" else STANDARD_EFFECTS
     badge = "🩷" if cat == "emo" else "🔵"
     per_page = 10
     total_pages = (len(effects_list) + per_page - 1) // per_page
     page = max(0, min(page, total_pages - 1))
     chunk = effects_list[page * per_page:(page + 1) * per_page]
+
+    static_btn_text = "🎞 Исходная анимация (вектор .TGS)" if is_animated_src else "⚪️ Без анимации (только вектор)"
+
     rows = [
         [
             {"text": f"🔵 Обычные ({len(STANDARD_EFFECTS)})" + (" •" if cat == "std" else ""), "callback_data": "cat:std:0"},
             {"text": f"🩷 Эмоции ({len(EMOTION_EFFECTS)})" + (" •" if cat == "emo" else ""), "callback_data": "cat:emo:0"},
         ],
         [
-            {"text": "⚪️ Без анимации (только вектор)", "callback_data": "eff:none"}
+            {"text": static_btn_text, "callback_data": "eff:none"}
         ]
     ]
     for i in range(0, len(chunk), 2):
@@ -122,10 +125,11 @@ def build_keyboard(cat="std", page=0):
     return {"inline_keyboard": rows}
 
 
-def get_menu_text(cat="std", extra_note=""):
-    head = "✅ Файл готов! Выберите анимацию или векторизацию без движения:"
+def get_menu_text(cat="std", extra_note="", is_animated_src=False):
     if extra_note:
-        head = f"✅ {extra_note}\nВыберите анимацию или сохранение без изменений:"
+        head = f"✅ {extra_note}\nВыберите «Исходную анимацию» или добавьте эффект:" if is_animated_src else f"✅ {extra_note}\nВыберите анимацию или сохранение без изменений:"
+    else:
+        head = "✅ Файл готов! Выберите режим конвертации:"
     return (
         f"{head}\n\n"
         f"🔵 Обычные эффекты — {len(STANDARD_EFFECTS)} шт." + (" (активно)" if cat == "std" else "") + "\n"
@@ -151,7 +155,7 @@ def handle_update(upd):
                         "• Гифку (GIF или MP4-анимацию)\n"
                         "• Любой стикер или премиум-эмодзи в сообщении\n"
                         "• Готовый JSON (Lottie) или .TGS\n\n"
-                        "Я векторизую его в .TGS без анимации или наложу любой из 70 эффектов (60 FPS)."
+                        "Я переведу его в векторный стикер .TGS с исходной анимацией или наложу любой из 70 эффектов (60 FPS)."
                     )
                 })
                 return
@@ -235,11 +239,12 @@ def handle_update(upd):
                 else:
                     USER_IMAGES[uid] = ("raster", raw_bytes)
 
+                is_anim = USER_IMAGES[uid][0] in ("gif_frames", "lottie")
                 tg_request("editMessageText", {
                     "chat_id": chat_id,
                     "message_id": wait_msg["result"]["message_id"],
-                    "text": get_menu_text("std", extra_note=extra_note),
-                    "reply_markup": build_keyboard("std", 0)
+                    "text": get_menu_text("std", extra_note=extra_note, is_animated_src=is_anim),
+                    "reply_markup": build_keyboard("std", 0, is_animated_src=is_anim)
                 })
 
         elif "callback_query" in upd:
@@ -253,29 +258,45 @@ def handle_update(upd):
             if data == "noop":
                 tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
                 return
+            is_anim = uid in USER_IMAGES and USER_IMAGES[uid][0] in ("gif_frames", "lottie")
             if data.startswith("cat:"):
                 _, cat, page_str = data.split(":", 2)
                 tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
-                tg_request("editMessageText", {"chat_id": chat_id, "message_id": msg_id, "text": get_menu_text(cat), "reply_markup": build_keyboard(cat, int(page_str))})
+                tg_request("editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": get_menu_text(cat, is_animated_src=is_anim),
+                    "reply_markup": build_keyboard(cat, int(page_str), is_animated_src=is_anim)
+                })
                 return
             if data.startswith("eff:"):
                 eff_id = data.split(":", 1)[1]
                 if uid not in USER_IMAGES:
                     tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⚠️ Сначала отправьте картинку, гифку или стикер!", "show_alert": True})
                     return
-                tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Собираю векторный .TGS..."})
+                tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Собираю векторный .TGS стикер..."})
                 tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
                 kb_size = len(tgs_bytes) / 1024.0
+                if len(tgs_bytes) > 64 * 1024:
+                    tg_request("sendMessage", {
+                        "chat_id": chat_id,
+                        "text": f"⚠️ Анимация получилась слишком сложной ({kb_size:.1f} КБ при лимите Telegram 64 КБ), поэтому Telegram может показать её как файл, а не стикер. Попробуйте более короткую или контрастную гифку."
+                    })
                 cat_id, eff_label = ALL_EFFECTS.get(eff_id, ("std", eff_id))
                 if eff_id == "none":
-                    caption_text = f"{eff_label} ({kb_size:.1f} КБ, TGS)"
+                    label_show = "🎞 Исходная анимация" if is_anim else eff_label
+                    caption_text = f"{label_show} ({kb_size:.1f} КБ, TGS)"
                     menu_cat = "std"
                 else:
                     cat_badge = "🩷 Эмоция" if cat_id == "emo" else "🔵 Обычный"
                     caption_text = f"{cat_badge}: {eff_label} ({kb_size:.1f} КБ, 60 FPS)"
                     menu_cat = cat_id
                 tg_request("sendSticker", data={"chat_id": chat_id}, files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")})
-                tg_request("sendMessage", {"chat_id": chat_id, "text": caption_text, "reply_markup": build_keyboard(menu_cat, 0)})
+                tg_request("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": caption_text,
+                    "reply_markup": build_keyboard(menu_cat, 0, is_animated_src=is_anim)
+                })
     except Exception as e:
         print("Update handler error:", e)
 
