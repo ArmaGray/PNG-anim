@@ -621,7 +621,6 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=24):
             raise RuntimeError("imageio не установлен для чтения MP4/WebM анимаций")
         meta = iio.immeta(raw_bytes, plugin="pyav")
         fps = float(meta.get("fps") or 30.0)
-        # Используем 100% реальный FPS видео без искажения длительности цикла!
         step_ms = 1000.0 / max(1.0, fps)
         for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
             if idx >= 120:
@@ -655,10 +654,94 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=24):
     return frames, total_lottie_frames
 
 
+def _mat_identity():
+    return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def _mat_mul(m1, m2):
+    a1, b1, c1, d1, tx1, ty1 = m1
+    a2, b2, c2, d2, tx2, ty2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * tx2 + c1 * ty2 + tx1,
+        b1 * tx2 + d1 * ty2 + ty1,
+    )
+
+
+def _mat_point(m, x, y):
+    a, b, c, d, tx, ty = m
+    return a * x + c * y + tx, b * x + d * y + ty
+
+
+def _get_prop_samples(prop, default_val):
+    if not isinstance(prop, dict):
+        return [default_val]
+    k = prop.get("k")
+    if prop.get("a") == 1 and isinstance(k, list):
+        samples = []
+        for kf in k:
+            if not isinstance(kf, dict):
+                continue
+            for key_name in ("s", "e"):
+                val = kf.get(key_name)
+                if val is not None:
+                    samples.append(val)
+        return samples if samples else [default_val]
+    return [k if k is not None else default_val]
+
+
+def _get_transform_matrices(ks):
+    if not isinstance(ks, dict):
+        return [_mat_identity()]
+    p_samples = _get_prop_samples(ks.get("p"), [0.0, 0.0])
+    a_samples = _get_prop_samples(ks.get("a"), [0.0, 0.0])
+    s_samples = _get_prop_samples(ks.get("s"), [100.0, 100.0])
+    r_samples = _get_prop_samples(ks.get("r"), 0.0)
+
+    max_len = max(len(p_samples), len(a_samples), len(s_samples), len(r_samples))
+    mats = []
+    for i in range(max_len):
+        p = p_samples[min(i, len(p_samples) - 1)]
+        a = a_samples[min(i, len(a_samples) - 1)]
+        s = s_samples[min(i, len(s_samples) - 1)]
+        r = r_samples[min(i, len(r_samples) - 1)]
+
+        px = float(p[0]) if isinstance(p, (list, tuple)) and len(p) >= 2 else 0.0
+        py = float(p[1]) if isinstance(p, (list, tuple)) and len(p) >= 2 else 0.0
+        ax = float(a[0]) if isinstance(a, (list, tuple)) and len(a) >= 2 else 0.0
+        ay = float(a[1]) if isinstance(a, (list, tuple)) and len(a) >= 2 else 0.0
+        sx = (float(s[0]) / 100.0) if isinstance(s, (list, tuple)) and len(s) >= 2 else 1.0
+        sy = (float(s[1]) / 100.0) if isinstance(s, (list, tuple)) and len(s) >= 2 else 1.0
+        r_val = float(r[0]) if isinstance(r, (list, tuple)) and r else (float(r) if isinstance(r, (int, float)) else 0.0)
+
+        rad = math.radians(r_val)
+        cos_r = math.cos(rad)
+        sin_r = math.sin(rad)
+
+        # M = T(p) * R(r) * S(s) * T(-a)
+        m_a = cos_r * sx
+        m_b = sin_r * sx
+        m_c = -sin_r * sy
+        m_d = cos_r * sy
+        m_tx = px - (m_a * ax + m_c * ay)
+        m_ty = py - (m_b * ax + m_d * ay)
+        mats.append((m_a, m_b, m_c, m_d, m_tx, m_ty))
+    return mats
+
+
 def _collect_lottie_bounds(base_lottie):
     xs, ys = [], []
 
-    def walk_shapes(items):
+    def add_transformed_pt(mats, x, y):
+        for m in mats:
+            tx, ty = _mat_point(m, x, y)
+            xs.append(tx)
+            ys.append(ty)
+
+    def walk_shapes(items, parent_mats):
         if not isinstance(items, list):
             return
         for it in items:
@@ -666,32 +749,97 @@ def _collect_lottie_bounds(base_lottie):
                 continue
             ty = it.get("ty")
             if ty == "gr":
-                walk_shapes(it.get("it"))
+                sub_items = it.get("it") or []
+                tr_item = next((sub for sub in sub_items if isinstance(sub, dict) and sub.get("ty") == "tr"), None)
+                if tr_item:
+                    tr_mats = _get_transform_matrices(tr_item)
+                    combined = [_mat_mul(pm, tm) for pm in parent_mats for tm in tr_mats]
+                    if len(combined) > 16:
+                        step = len(combined) / 16.0
+                        combined = [combined[int(i * step)] for i in range(16)]
+                else:
+                    combined = parent_mats
+                walk_shapes(sub_items, combined)
             elif ty == "sh":
                 k = it.get("ks", {}).get("k")
                 if isinstance(k, dict):
-                    verts = k.get("v", [])
-                    for pt in verts:
+                    for pt in k.get("v", []):
                         if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                            xs.append(float(pt[0]))
-                            ys.append(float(pt[1]))
+                            add_transformed_pt(parent_mats, float(pt[0]), float(pt[1]))
                 elif isinstance(k, list):
                     for kf in k:
-                        s_val = kf.get("s")
-                        if isinstance(s_val, list) and s_val and isinstance(s_val[0], dict):
-                            for pt in s_val[0].get("v", []):
-                                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                                    xs.append(float(pt[0]))
-                                    ys.append(float(pt[1]))
+                        if not isinstance(kf, dict):
+                            continue
+                        for key_name in ("s", "e"):
+                            s_val = kf.get(key_name)
+                            if isinstance(s_val, list) and s_val and isinstance(s_val[0], dict):
+                                for pt in s_val[0].get("v", []):
+                                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                        add_transformed_pt(parent_mats, float(pt[0]), float(pt[1]))
+            elif ty == "rc":
+                p_list = _get_prop_samples(it.get("p"), [0.0, 0.0])
+                s_list = _get_prop_samples(it.get("s"), [0.0, 0.0])
+                for p in p_list:
+                    for s in s_list:
+                        if isinstance(p, (list, tuple)) and isinstance(s, (list, tuple)) and len(p) >= 2 and len(s) >= 2:
+                            cx, cy = float(p[0]), float(p[1])
+                            hw, hh = float(s[0]) / 2.0, float(s[1]) / 2.0
+                            for dx in (-hw, hw):
+                                for dy in (-hh, hh):
+                                    add_transformed_pt(parent_mats, cx + dx, cy + dy)
+            elif ty == "el":
+                p_list = _get_prop_samples(it.get("p"), [0.0, 0.0])
+                s_list = _get_prop_samples(it.get("s"), [0.0, 0.0])
+                for p in p_list:
+                    for s in s_list:
+                        if isinstance(p, (list, tuple)) and isinstance(s, (list, tuple)) and len(p) >= 2 and len(s) >= 2:
+                            cx, cy = float(p[0]), float(p[1])
+                            rx, ry = float(s[0]) / 2.0, float(s[1]) / 2.0
+                            for dx in (-rx, rx):
+                                for dy in (-ry, ry):
+                                    add_transformed_pt(parent_mats, cx + dx, cy + dy)
 
-    for lyr in base_lottie.get("layers", []):
-        if isinstance(lyr, dict):
-            walk_shapes(lyr.get("shapes"))
+    def scan_layers(layers_list):
+        if not isinstance(layers_list, list):
+            return
+        by_ind = {lyr.get("ind"): lyr for lyr in layers_list if isinstance(lyr, dict) and isinstance(lyr.get("ind"), int)}
+        cache = {}
+
+        def get_layer_mats(lyr, visited=None):
+            ind = lyr.get("ind")
+            if ind in cache:
+                return cache[ind]
+            if visited is None:
+                visited = set()
+            if ind is not None:
+                if ind in visited:
+                    return [_mat_identity()]
+                visited.add(ind)
+            own_mats = _get_transform_matrices(lyr.get("ks"))
+            p_ind = lyr.get("parent")
+            if p_ind in by_ind:
+                p_mats = get_layer_mats(by_ind[p_ind], visited)
+                res = [_mat_mul(pm, om) for pm in p_mats for om in own_mats]
+                if len(res) > 20:
+                    step = len(res) / 20.0
+                    res = [res[int(i * step)] for i in range(20)]
+            else:
+                res = own_mats
+            if ind is not None:
+                cache[ind] = res
+            return res
+
+        for lyr in layers_list:
+            if not isinstance(lyr, dict):
+                continue
+            if lyr.get("ty") == 4:
+                l_mats = get_layer_mats(lyr)
+                walk_shapes(lyr.get("shapes"), l_mats)
+
+    scan_layers(base_lottie.get("layers"))
     for asset in base_lottie.get("assets", []):
         if isinstance(asset, dict):
-            for lyr in asset.get("layers", []):
-                if isinstance(lyr, dict):
-                    walk_shapes(lyr.get("shapes"))
+            scan_layers(asset.get("layers"))
 
     if len(xs) < 3 or len(ys) < 3:
         return None
@@ -782,8 +930,6 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
     shared_pal_11 = build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400)
     shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1750)
 
-    # Возвращаем пресет с высокой сеткой (230 -> 210), который давал 50.3 КБ на видео,
-    # и плавным шагом кадров по реальной длительности (без искажения)
     presets = [
         (min(len(frames), 14), 225, shared_pal_11, 0.30, 1),
         (min(len(frames), 12), 210, shared_pal_11, 0.33, 0),
