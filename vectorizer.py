@@ -23,24 +23,25 @@ def _rgb_lum(rgb):
     return rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114
 
 
-def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
+def extract_clean_palette(color_counts, dist_sq_thresh=1500, max_colors=10):
     if not color_counts:
-        return [(20, 20, 24)]
+        return [(26, 26, 30)]
 
-    dark_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) < 78]
+    # Объединяем все тёмные и тёмно-коричневые/серые пиксели контура (lum < 105)
+    # в один нейтральный угольно-чёрный цвет без коричневого оттенка
+    dark_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) < 105]
     if dark_pixels:
         tot_d = sum(cnt for _, cnt in dark_pixels)
-        dr = int(round(sum(rgb[0] * cnt for rgb, cnt in dark_pixels) / float(tot_d)))
-        dg = int(round(sum(rgb[1] * cnt for rgb, cnt in dark_pixels) / float(tot_d)))
-        db = int(round(sum(rgb[2] * cnt for rgb, cnt in dark_pixels) / float(tot_d)))
-        unified_dark = (min(dr, 28), min(dg, 28), min(db, 32))
+        avg_lum = sum(_rgb_lum(rgb) * cnt for rgb, cnt in dark_pixels) / float(tot_d)
+        c_val = max(22, min(42, int(round(avg_lum * 0.55))))
+        unified_dark = (c_val, c_val, c_val + 2)
     else:
         unified_dark = None
 
     accent_candidates = []
     for rgb, cnt in color_counts.items():
         lum = _rgb_lum(rgb)
-        if lum < 78:
+        if lum < 105:
             continue
         sat = _rgb_sat(rgb)
         if (sat > 0.45 and cnt >= 2) or (lum > 235 and sat < 0.20 and cnt >= 2):
@@ -60,7 +61,7 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
     clusters = [{"rgb": rgb, "count": 999999, "locked": True} for rgb in accents]
 
     for rgb, cnt in sorted(color_counts.items(), key=lambda x: x[1], reverse=True):
-        if _rgb_lum(rgb) < 78:
+        if _rgb_lum(rgb) < 105:
             continue
         placed = False
         for cl in clusters:
@@ -81,18 +82,18 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
 
     sorted_cl = sorted(clusters, key=lambda x: x["count"], reverse=True)
     res = [cl["rgb"] for cl in sorted_cl[:max_colors]]
-    return res if res else [(20, 20, 24)]
+    return res if res else [(28, 28, 30)]
 
 
-def build_shared_palette(frames, max_colors=10, dist_sq_thresh=1400):
+def build_shared_palette(frames, max_colors=10, dist_sq_thresh=1500):
     all_counts = {}
-    sample_step = max(1, len(frames) // 8)
+    sample_step = max(1, len(frames) // 6)
     for frm in frames[::sample_step]:
         rgba = frm.convert("RGBA")
         w, h = rgba.size
         if w == 0 or h == 0:
             continue
-        scale = min(1.0, 190.0 / max(w, h))
+        scale = min(1.0, 160.0 / max(w, h))
         sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
         small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
         _, _, _, sa = small.split()
@@ -108,7 +109,7 @@ def build_shared_palette(frames, max_colors=10, dist_sq_thresh=1400):
             rgb = (pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
     if not all_counts:
-        return [(20, 20, 24)]
+        return [(28, 28, 30)]
     return extract_clean_palette(all_counts, dist_sq_thresh=dist_sq_thresh, max_colors=max_colors)
 
 
@@ -171,79 +172,103 @@ def dilate_mask_4(mask, w, h):
 
 
 def rdp_simplify(points, epsilon):
-    if len(points) < 3:
+    n = len(points)
+    if n < 3:
         return points
-    start, end = points[0], points[-1]
-    dx, dy = end[0] - start[0], end[1] - start[1]
-    norm = math.hypot(dx, dy)
-    max_dist, index = -1.0, -1
-    if norm == 0:
-        sx, sy = start
-        for i in range(1, len(points) - 1):
-            px, py = points[i]
-            dist = math.hypot(px - sx, py - sy)
-            if dist > max_dist:
-                max_dist, index = dist, i
-    else:
-        inv_norm = 1.0 / norm
-        c_term = end[0] * start[1] - end[1] * start[0]
-        for i in range(1, len(points) - 1):
-            px, py = points[i]
-            dist = abs(dy * px - dx * py + c_term) * inv_norm
-            if dist > max_dist:
-                max_dist, index = dist, i
-    if max_dist > epsilon:
-        return rdp_simplify(points[:index + 1], epsilon)[:-1] + rdp_simplify(points[index:], epsilon)
-    return [start, end]
+    stack = [(0, n - 1)]
+    keep = [False] * n
+    keep[0] = True
+    keep[n - 1] = True
+    hypot = math.hypot
+    while stack:
+        s_idx, e_idx = stack.pop()
+        if e_idx - s_idx < 2:
+            continue
+        sx, sy = points[s_idx]
+        ex, ey = points[e_idx]
+        dx = ex - sx
+        dy = ey - sy
+        norm = hypot(dx, dy)
+        max_dist = -1.0
+        index = -1
+        if norm == 0.0:
+            for i in range(s_idx + 1, e_idx):
+                px, py = points[i]
+                dist = hypot(px - sx, py - sy)
+                if dist > max_dist:
+                    max_dist = dist
+                    index = i
+        else:
+            inv_norm = 1.0 / norm
+            c_term = ex * sy - ey * sx
+            for i in range(s_idx + 1, e_idx):
+                px, py = points[i]
+                dist = abs(dy * px - dx * py + c_term) * inv_norm
+                if dist > max_dist:
+                    max_dist = dist
+                    index = i
+        if max_dist > epsilon and index != -1:
+            keep[index] = True
+            stack.append((s_idx, index))
+            stack.append((index, e_idx))
+    return [points[i] for i in range(n) if keep[i]]
 
 
 def simplify_closed_polygon(poly, epsilon):
-    if len(poly) < 4:
+    n = len(poly)
+    if n < 4:
         return poly
-    p0 = poly[0]
-    split_idx = max(range(1, len(poly)), key=lambda i: (poly[i][0] - p0[0]) ** 2 + (poly[i][1] - p0[1]) ** 2)
+    p0x, p0y = poly[0]
+    split_idx = 0
+    max_d2 = -1.0
+    for i in range(1, n):
+        dx = poly[i][0] - p0x
+        dy = poly[i][1] - p0y
+        d2 = dx * dx + dy * dy
+        if d2 > max_d2:
+            max_d2 = d2
+            split_idx = i
     if split_idx == 0:
         return poly
     p1 = rdp_simplify(poly[:split_idx + 1], epsilon)
-    p2 = rdp_simplify(poly[split_idx:] + [p0], epsilon)
+    p2 = rdp_simplify(poly[split_idx:] + [poly[0]], epsilon)
     res = p1[:-1] + p2[:-1]
     return res if len(res) >= 3 else poly
 
 
-def smooth_diagonal_stairs(pts, iterations=8, alpha=0.48):
+def smooth_diagonal_stairs(pts, iterations=10, alpha=0.48):
     res = list(pts)
     one_minus = 1.0 - alpha
     half_alpha = 0.5 * alpha
+    hypot = math.hypot
     for _ in range(iterations):
         n = len(res)
         if n < 4:
             break
-        nxt = []
+        nxt = [None] * n
         for i in range(n):
             p_prev = res[i - 1]
             p0 = res[i]
-            p_next = res[(i + 1) % n]
-            v1x, v1y = p0[0] - p_prev[0], p0[1] - p_prev[1]
-            v2x, v2y = p_next[0] - p0[0], p_next[1] - p0[1]
-            l1 = math.hypot(v1x, v1y)
-            l2 = math.hypot(v2x, v2y)
-            if l1 > 0 and l2 > 0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.68:
-                nxt.append(p0)
+            p_next = res[i + 1 if i + 1 < n else 0]
+            v1x = p0[0] - p_prev[0]
+            v1y = p0[1] - p_prev[1]
+            v2x = p_next[0] - p0[0]
+            v2y = p_next[1] - p0[1]
+            l1 = hypot(v1x, v1y)
+            l2 = hypot(v2x, v2y)
+            if l1 > 0.0 and l2 > 0.0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.74:
+                nxt[i] = p0
             else:
-                nxt.append((
+                nxt[i] = (
                     p0[0] * one_minus + (p_prev[0] + p_next[0]) * half_alpha,
                     p0[1] * one_minus + (p_prev[1] + p_next[1]) * half_alpha
-                ))
+                )
         res = nxt
     return res
 
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.32, smooth_iters=8, round_digits=1):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.30, smooth_iters=10, round_digits=1):
     segments = {}
-
-    def add_seg(p1, p2):
-        if p1 != p2:
-            segments.setdefault(p1, []).append(p2)
 
     for y in range(h + 1):
         row_above = mask[y - 1] if y > 0 else None
@@ -258,37 +283,40 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.32, s
             if idx == 0 or idx == 15:
                 continue
             x2 = 2 * x
-            top, right, bottom, left = (x2 + 1, y2), (x2 + 2, y2 + 1), (x2 + 1, y2 + 2), (x2, y2 + 1)
+            top = (x2 + 1, y2)
+            right = (x2 + 2, y2 + 1)
+            bottom = (x2 + 1, y2 + 2)
+            left = (x2, y2 + 1)
             if idx == 1:
-                add_seg(left, bottom)
+                segments.setdefault(left, []).append(bottom)
             elif idx == 2:
-                add_seg(bottom, right)
+                segments.setdefault(bottom, []).append(right)
             elif idx == 3:
-                add_seg(left, right)
+                segments.setdefault(left, []).append(right)
             elif idx == 4:
-                add_seg(right, top)
+                segments.setdefault(right, []).append(top)
             elif idx == 5:
-                add_seg(left, top)
-                add_seg(right, bottom)
+                segments.setdefault(left, []).append(top)
+                segments.setdefault(right, []).append(bottom)
             elif idx == 6:
-                add_seg(bottom, top)
+                segments.setdefault(bottom, []).append(top)
             elif idx == 7:
-                add_seg(left, top)
+                segments.setdefault(left, []).append(top)
             elif idx == 8:
-                add_seg(top, left)
+                segments.setdefault(top, []).append(left)
             elif idx == 9:
-                add_seg(top, bottom)
+                segments.setdefault(top, []).append(bottom)
             elif idx == 10:
-                add_seg(top, right)
-                add_seg(bottom, left)
+                segments.setdefault(top, []).append(right)
+                segments.setdefault(bottom, []).append(left)
             elif idx == 11:
-                add_seg(top, right)
+                segments.setdefault(top, []).append(right)
             elif idx == 12:
-                add_seg(right, left)
+                segments.setdefault(right, []).append(left)
             elif idx == 13:
-                add_seg(right, bottom)
+                segments.setdefault(right, []).append(bottom)
             elif idx == 14:
-                add_seg(bottom, left)
+                segments.setdefault(bottom, []).append(left)
 
     polygons = []
     while segments:
@@ -325,11 +353,11 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.32, s
 def vectorize_pil_image(
     im,
     grid_size=380,
-    max_colors=12,
-    epsilon=0.32,
+    max_colors=10,
+    epsilon=0.30,
     target_max=488.0,
     fixed_box=None,
-    smooth_iters=8,
+    smooth_iters=10,
     passes=2,
     round_digits=1,
     fixed_palette=None,
@@ -388,10 +416,10 @@ def vectorize_pil_image(
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
         if not all_counts:
             return []
-        palette = extract_clean_palette(all_counts, dist_sq_thresh=1400, max_colors=max_colors)
+        palette = extract_clean_palette(all_counts, dist_sq_thresh=1500, max_colors=max_colors)
 
     pal_cache = {}
-    dark_pal_indices = {i for i, rgb in enumerate(palette) if _rgb_lum(rgb) < 78}
+    dark_pal_indices = {i for i, rgb in enumerate(palette) if _rgb_lum(rgb) < 105}
 
     def nearest_pal_idx(r, g, b):
         key = (r >> 2, g >> 2, b >> 2)
@@ -441,7 +469,7 @@ def vectorize_pil_image(
         key=lambda c: _rgb_lum(palette[c])
     )
     dark_lum = _rgb_lum(palette[darkest_idx])
-    has_dark_outline = dark_lum < 95
+    has_dark_outline = dark_lum < 110
 
     scale_x = final_w / gw
     scale_y = final_h / gh
@@ -455,17 +483,16 @@ def vectorize_pil_image(
         non_dark = [(c, cnt) for c, cnt in sorted_colors if c != base_idx]
         non_dark.sort(key=lambda item: item[1], reverse=True)
 
-        # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ:
-        # 1) Нахлёст (dilate_mask_4) применяется ТОЛЬКО к самому крупному фоновому цвету (idx_nd == 0, напр. голубой капюшон),
-        #    чтобы закрыть щели на стыке с соседями, но НЕ раздувать тени, щёки и блики в пятна!
-        # 2) Все детали (щёки, рот, блики, язычок) строятся по точной маске raw_mask и лежат поверх базовой заливки.
+        # Строим цветные слои строго по их точным контурам без искусственного раздувания (dilate),
+        # а для самых крупных заливок закрываем только внутренние стыки с соседними не-чёрными цветами,
+        # чтобы не было ни вылезающих ступенек наслоения, ни щелей на границах.
         for idx_nd, (c_idx, _) in enumerate(non_dark):
             raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
-            if idx_nd == 0 and len(non_dark) > 1:
+            if idx_nd < 2 and len(non_dark) > 1:
                 dil = dilate_mask_4(raw_mask, gw, gh)
                 merged_mask = [
                     [
-                        1 if (raw_mask[y][x] or (dil[y][x] and grid[y][x] is not None and grid[y][x] not in dark_pal_indices)) else 0
+                        1 if (raw_mask[y][x] or (dil[y][x] and grid[y][x] is not None and grid[y][x] not in dark_pal_indices and grid[y][x] != c_idx)) else 0
                         for x in range(gw)
                     ]
                     for y in range(gh)
@@ -502,9 +529,9 @@ def vectorize_pil_image(
     return shapes_items
 
 
-def vectorize_high_quality(img_bytes, grid_size=420, max_colors=14, epsilon=0.30, target_max=488.0, round_digits=1):
+def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.30, target_max=488.0, round_digits=1):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=8, passes=2, round_digits=round_digits, median_clean=False)
+    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=10, passes=2, round_digits=round_digits, median_clean=False)
 
 
 def remove_solid_bg_if_opaque(frames):
@@ -707,17 +734,17 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 union_box[3] = max(union_box[3], b[3])
     fixed_box = tuple(union_box) if union_box else None
 
-    # Компактная чистая палитра (10 и 8 цветов) убирает лишние слои-тени и экономит 35% веса файла,
-    # позволяя сохранить высокую сетку (210-240 px) и идеально плавные кривые (epsilon 0.30-0.36)!
-    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1400)
-    shared_pal_8 = build_shared_palette(frames, max_colors=8, dist_sq_thresh=1800)
+    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1500)
+    shared_pal_8 = build_shared_palette(frames, max_colors=8, dist_sq_thresh=1850)
 
+    # Начинаем сразу с оптимального баланса (11 кадров, сетка 225 px, epsilon 0.32),
+    # чтобы бот не тратил время на тяжёлые пресеты, которые всё равно превысят 62 КБ,
+    # а выдавал плавный результат с первой или второй попытки.
     presets = [
-        (min(len(frames), 12), 240, shared_pal_10, 0.30, 1),
-        (min(len(frames), 10), 215, shared_pal_10, 0.34, 0),
-        (min(len(frames), 9), 195, shared_pal_8, 0.38, 0),
-        (min(len(frames), 8), 175, shared_pal_8, 0.42, 0),
-        (min(len(frames), 7), 155, shared_pal_8, 0.46, 0),
+        (min(len(frames), 11), 225, shared_pal_10, 0.32, 1),
+        (min(len(frames), 10), 205, shared_pal_10, 0.35, 0),
+        (min(len(frames), 9), 185, shared_pal_8, 0.38, 0),
+        (min(len(frames), 8), 165, shared_pal_8, 0.42, 0),
     ]
 
     best_tgs = None
@@ -750,7 +777,7 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 epsilon=eps,
                 target_max=target_max,
                 fixed_box=fixed_box,
-                smooth_iters=8,
+                smooth_iters=10,
                 passes=2,
                 round_digits=r_digits,
                 fixed_palette=pal_use,
@@ -807,9 +834,9 @@ def generate_tgs(source_entry, effect_id):
     total_frames = 120
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
     presets = [
-        (420, 14, 0.30, 1),
-        (360, 12, 0.36, 1),
-        (310, 10, 0.44, 1),
+        (420, 12, 0.30, 1),
+        (360, 10, 0.36, 1),
+        (310, 9, 0.44, 1),
         (260, 8, 0.52, 0),
     ]
     target_max = 512.0 if effect_id == "none" else 488.0
