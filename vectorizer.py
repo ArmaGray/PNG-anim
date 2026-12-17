@@ -621,9 +621,8 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
             raise RuntimeError("imageio не установлен для чтения MP4/WebM анимаций")
         meta = iio.immeta(raw_bytes, plugin="pyav")
         fps = float(meta.get("fps") or 30.0)
-        # Telegram часто отдаёт MP4-гифки со служебным fps=15..25 при дублированных/удвоенных интервалах.
-        # Ускоряем расчётный шаг в 2 раза, чтобы цикл воспроизводился в живом оригинальном темпе.
-        step_ms = (1000.0 / max(1.0, fps)) * 0.5
+        # Золотая середина между 1.0 (было медленно) и 0.5 (стало быстро) -> коэффициент 0.75
+        step_ms = (1000.0 / max(1.0, fps)) * 0.75
         for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
             if idx >= 90:
                 break
@@ -635,19 +634,19 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
         for idx in range(n_frames):
             im.seek(idx)
             frames.append(im.convert("RGBA").copy())
-            raw_dur = float(im.info.get("duration", 30) or 30)
+            raw_dur = float(im.info.get("duration", 35) or 35)
             if raw_dur < 15:
-                raw_dur = 25.0
+                raw_dur = 32.0
             else:
-                raw_dur *= 0.5
+                raw_dur *= 0.75
             durations_ms.append(raw_dur)
 
     if not frames:
-        return [], 36
+        return [], 48
 
     total_ms = sum(durations_ms)
-    total_ms = max(180.0, min(2500.0, total_ms))
-    total_lottie_frames = max(12, min(150, int(round((total_ms / 1000.0) * 60.0))))
+    total_ms = max(220.0, min(2800.0, total_ms))
+    total_lottie_frames = max(14, min(168, int(round((total_ms / 1000.0) * 60.0))))
 
     if len(frames) > max_frames:
         step = len(frames) / float(max_frames)
