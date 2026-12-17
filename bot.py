@@ -1,10 +1,18 @@
 import os
+import sys
 import json
 import gzip
 import time
 import threading
 import urllib.request
+import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 try:
     import cairosvg
@@ -13,6 +21,10 @@ except Exception:
 
 from effects import STANDARD_EFFECTS, EMOTION_EFFECTS, ALL_EFFECTS
 from vectorizer import extract_animation_frames, generate_tgs
+
+
+def log(*args):
+    print(*args, flush=True)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -34,6 +46,7 @@ def start_health_server():
     port = int(os.environ.get("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"Health server started on port {port}")
 
 
 start_health_server()
@@ -48,6 +61,7 @@ if env_users:
 
 ALLOWED_USERS = DEFAULT_ALLOWED
 USER_IMAGES = {}
+RENDER_SEMAPHORE = threading.Semaphore(1)
 
 
 def tg_request(method, data=None, files=None):
@@ -66,32 +80,15 @@ def tg_request(method, data=None, files=None):
         req = urllib.request.Request(url, data=bytes(body), headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
     else:
         req = urllib.request.Request(url, data=json.dumps(data or {}).encode("utf-8"), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=35) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def download_tg_file(file_id):
     info = tg_request("getFile", {"file_id": file_id})
     file_path = info["result"]["file_path"]
-    with urllib.request.urlopen(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=45) as resp:
+    with urllib.request.urlopen(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=35) as resp:
         return resp.read(), file_path
-
-
-def extract_custom_emoji_file_id(msg):
-    for field in ("entities", "caption_entities"):
-        for ent in msg.get(field, []):
-            if ent.get("type") == "custom_emoji" and ent.get("custom_emoji_id"):
-                ce_id = ent["custom_emoji_id"]
-                res = tg_request("getCustomEmojiStickers", {"custom_emoji_ids": [ce_id]})
-                stickers = res.get("result", [])
-                if stickers:
-                    stk = stickers[0]
-                    if stk.get("is_animated"):
-                        return stk["file_id"], "tgs"
-                    if stk.get("is_video"):
-                        return stk["file_id"], "video_anim"
-                    return stk["file_id"], "raster"
-    return None, None
 
 
 def build_keyboard(cat="std", page=0, is_animated_src=False):
@@ -145,18 +142,10 @@ def handle_update(upd):
             chat_id = msg["chat"]["id"]
             if uid not in ALLOWED_USERS:
                 return
-
             if msg.get("text", "").startswith("/start"):
                 tg_request("sendMessage", {
                     "chat_id": chat_id,
-                    "text": (
-                        "👋 Отправьте мне:\n"
-                        "• Картинку (PNG, WEBP, JPG, SVG)\n"
-                        "• Гифку (GIF или MP4-анимацию)\n"
-                        "• Любой стикер или премиум-эмодзи в сообщении\n"
-                        "• Готовый JSON (Lottie) или .TGS\n\n"
-                        "Я переведу его в векторный стикер .TGS с исходной анимацией или наложу любой из 70 эффектов (60 FPS)."
-                    )
+                    "text": "👋 Отправьте фото (PNG, WEBP, JPG, SVG), GIF-анимацию, стикер или кастомный эмодзи — я превращу его в векторный .TGS (512×512) без движения, с исходной анимацией или с любым из 70 эффектов."
                 })
                 return
 
@@ -167,7 +156,7 @@ def handle_update(upd):
                 anim = msg["animation"]
                 mime = anim.get("mime_type", "").lower()
                 fname = anim.get("file_name", "").lower()
-                if fname.endswith(".gif") or "gif" in mime:
+                if "gif" in mime and not fname.endswith(".mp4"):
                     file_id, mode = anim["file_id"], "gif"
                 else:
                     file_id, mode = anim["file_id"], "video_anim"
@@ -180,7 +169,7 @@ def handle_update(upd):
                     file_id, mode = doc["file_id"], "tgs"
                 elif fname.endswith(".svg") or "svg" in mime:
                     file_id, mode = doc["file_id"], "svg"
-                elif fname.endswith(".gif") or "gif" in mime:
+                elif fname.endswith(".gif") or mime == "image/gif":
                     file_id, mode = doc["file_id"], "gif"
                 elif fname.endswith((".mp4", ".webm")) or mime.startswith("video/"):
                     file_id, mode = doc["file_id"], "video_anim"
@@ -195,57 +184,74 @@ def handle_update(upd):
                 else:
                     file_id, mode = stk["file_id"], "raster"
             else:
-                file_id, mode = extract_custom_emoji_file_id(msg)
+                entities = msg.get("entities") or msg.get("caption_entities") or []
+                custom_ids = [e["custom_emoji_id"] for e in entities if e.get("type") == "custom_emoji" and e.get("custom_emoji_id")]
+                if custom_ids:
+                    res = tg_request("getCustomEmojiStickers", {"custom_emoji_ids": [custom_ids[0]]})
+                    stickers = res.get("result") or []
+                    if stickers:
+                        stk = stickers[0]
+                        if stk.get("is_animated"):
+                            file_id, mode = stk["file_id"], "tgs"
+                        elif stk.get("is_video"):
+                            file_id, mode = stk["file_id"], "video_anim"
+                        else:
+                            file_id, mode = stk["file_id"], "raster"
 
             if file_id:
-                wait_msg = tg_request("sendMessage", {"chat_id": chat_id, "text": "⏳ Читаю и подготавливаю кадры..."})
-                raw_bytes, fpath = download_tg_file(file_id)
-                fpath_l = fpath.lower()
-                extra_note = ""
+                log(f"Incoming media from {uid}: mode={mode}")
+                wait_msg = tg_request("sendMessage", {"chat_id": chat_id, "text": "⏳ Загружаю и разбираю файл..."})
+                wait_id = wait_msg["result"]["message_id"]
+                try:
+                    raw_bytes, fpath = download_tg_file(file_id)
+                    fpath_l = fpath.lower()
+                    extra_note = ""
 
-                if mode == "json" or fpath_l.endswith(".json"):
-                    USER_IMAGES[uid] = ("lottie", json.loads(raw_bytes.decode("utf-8")))
-                    extra_note = "Lottie JSON загружен!"
-                elif mode == "tgs" or fpath_l.endswith(".tgs"):
-                    USER_IMAGES[uid] = ("lottie", json.loads(gzip.decompress(raw_bytes).decode("utf-8")))
-                    extra_note = "Анимированный .TGS загружен!"
-                elif mode == "gif" or fpath_l.endswith(".gif"):
-                    frames, total_f = extract_animation_frames(raw_bytes, is_video=False, max_frames=24)
-                    if len(frames) > 1:
-                        USER_IMAGES[uid] = ("gif_frames", (frames, total_f))
-                        extra_note = f"GIF загружен ({len(frames)} кадров)!"
+                    if mode == "json" or fpath_l.endswith(".json"):
+                        USER_IMAGES[uid] = ("lottie", json.loads(raw_bytes.decode("utf-8")))
+                        extra_note = "Векторный Lottie загружен!"
+                    elif mode == "tgs" or fpath_l.endswith(".tgs"):
+                        USER_IMAGES[uid] = ("lottie", json.loads(gzip.decompress(raw_bytes).decode("utf-8")))
+                        extra_note = "Анимированный .TGS стикер загружен!"
+                    elif mode == "svg" or fpath_l.endswith(".svg"):
+                        if cairosvg is None:
+                            tg_request("editMessageText", {"chat_id": chat_id, "message_id": wait_id, "text": "❌ SVG не поддерживается (нет cairosvg). Отправьте PNG или JSON."})
+                            return
+                        USER_IMAGES[uid] = ("raster", cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512))
+                        extra_note = "SVG подготовлен!"
+                    elif mode in ("gif", "video_anim") or fpath_l.endswith((".gif", ".mp4", ".webm")):
+                        is_vid = (mode == "video_anim") or fpath_l.endswith((".mp4", ".webm"))
+                        frames, total_frames = extract_animation_frames(raw_bytes, is_video=is_vid, max_frames=16)
+                        if not frames:
+                            tg_request("editMessageText", {"chat_id": chat_id, "message_id": wait_id, "text": "❌ Не удалось извлечь кадры из анимации."})
+                            return
+                        if len(frames) == 1:
+                            import io
+                            buf = io.BytesIO()
+                            frames[0].save(buf, format="PNG")
+                            USER_IMAGES[uid] = ("raster", buf.getvalue())
+                            extra_note = "Кадр извлечён!"
+                        else:
+                            USER_IMAGES[uid] = ("gif_frames", (frames, total_frames))
+                            extra_note = f"Анимация готова ({len(frames)} кадров)!"
                     else:
                         USER_IMAGES[uid] = ("raster", raw_bytes)
-                elif mode == "video_anim" or fpath_l.endswith((".mp4", ".webm")):
-                    frames, total_f = extract_animation_frames(raw_bytes, is_video=True, max_frames=24)
-                    if not frames:
-                        tg_request("editMessageText", {
-                            "chat_id": chat_id,
-                            "message_id": wait_msg["result"]["message_id"],
-                            "text": "❌ Не удалось извлечь кадры из видео-стикера / MP4."
-                        })
-                        return
-                    USER_IMAGES[uid] = ("gif_frames", (frames, total_f))
-                    extra_note = f"Анимация загружена ({len(frames)} кадров)!"
-                elif mode == "svg" or fpath_l.endswith(".svg"):
-                    if cairosvg is None:
-                        tg_request("editMessageText", {
-                            "chat_id": chat_id,
-                            "message_id": wait_msg["result"]["message_id"],
-                            "text": "❌ SVG не поддерживается (нет cairosvg). Отправьте PNG или JSON."
-                        })
-                        return
-                    USER_IMAGES[uid] = ("raster", cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512))
-                else:
-                    USER_IMAGES[uid] = ("raster", raw_bytes)
+                        extra_note = "Картинка готова!"
 
-                is_anim = USER_IMAGES[uid][0] in ("gif_frames", "lottie")
-                tg_request("editMessageText", {
-                    "chat_id": chat_id,
-                    "message_id": wait_msg["result"]["message_id"],
-                    "text": get_menu_text("std", extra_note=extra_note, is_animated_src=is_anim),
-                    "reply_markup": build_keyboard("std", 0, is_animated_src=is_anim)
-                })
+                    is_anim = USER_IMAGES[uid][0] in ("gif_frames", "lottie")
+                    tg_request("editMessageText", {
+                        "chat_id": chat_id,
+                        "message_id": wait_id,
+                        "text": get_menu_text("std", extra_note=extra_note, is_animated_src=is_anim),
+                        "reply_markup": build_keyboard("std", 0, is_animated_src=is_anim)
+                    })
+                except Exception as inner_e:
+                    log("File processing error:", inner_e)
+                    tg_request("editMessageText", {
+                        "chat_id": chat_id,
+                        "message_id": wait_id,
+                        "text": f"❌ Ошибка при чтении файла: {inner_e}"
+                    })
 
         elif "callback_query" in upd:
             cq = upd["callback_query"]
@@ -258,7 +264,9 @@ def handle_update(upd):
             if data == "noop":
                 tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
                 return
+
             is_anim = uid in USER_IMAGES and USER_IMAGES[uid][0] in ("gif_frames", "lottie")
+
             if data.startswith("cat:"):
                 _, cat, page_str = data.split(":", 2)
                 tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
@@ -269,46 +277,75 @@ def handle_update(upd):
                     "reply_markup": build_keyboard(cat, int(page_str), is_animated_src=is_anim)
                 })
                 return
+
             if data.startswith("eff:"):
                 eff_id = data.split(":", 1)[1]
                 if uid not in USER_IMAGES:
-                    tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⚠️ Сначала отправьте картинку, гифку или стикер!", "show_alert": True})
+                    tg_request("answerCallbackQuery", {
+                        "callback_query_id": cq_id,
+                        "text": "⚠️ Бот был перезапущен — отправьте стикер или гифку заново!",
+                        "show_alert": True
+                    })
                     return
-                tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Собираю векторный .TGS стикер..."})
-                tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
-                kb_size = len(tgs_bytes) / 1024.0
-                if len(tgs_bytes) > 64 * 1024:
+
+                if not RENDER_SEMAPHORE.acquire(blocking=False):
+                    tg_request("answerCallbackQuery", {
+                        "callback_query_id": cq_id,
+                        "text": "⏳ Подождите, предыдущий стикер ещё собирается...",
+                        "show_alert": True
+                    })
+                    return
+
+                try:
+                    tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Создаю .TGS стикер..."})
+                    t0 = time.time()
+                    tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
+                    dt = time.time() - t0
+                    kb_size = len(tgs_bytes) / 1024.0
+                    log(f"Generated TGS for {uid}: eff={eff_id}, size={kb_size:.1f}KB, time={dt:.2f}s")
+
+                    cat_id, eff_label = ALL_EFFECTS.get(eff_id, ("std", eff_id))
+                    if eff_id == "none":
+                        label_show = "🎞 Исходная анимация" if is_anim else eff_label
+                        caption_text = f"{label_show} ({kb_size:.1f} КБ, TGS)"
+                        menu_cat = "std"
+                    else:
+                        cat_badge = "🩷 Эмоция" if cat_id == "emo" else "🔵 Обычный"
+                        caption_text = f"{cat_badge}: {eff_label} ({kb_size:.1f} КБ, 60 FPS)"
+                        menu_cat = cat_id
+
+                    if len(tgs_bytes) > 64 * 1024:
+                        tg_request("sendMessage", {
+                            "chat_id": chat_id,
+                            "text": f"⚠️ Анимация получилась слишком сложной ({kb_size:.1f} КБ при лимите Telegram 64 КБ). Попробуйте более простую гифку.",
+                            "reply_markup": build_keyboard(menu_cat, 0, is_animated_src=is_anim)
+                        })
+                        return
+
+                    tg_request("sendSticker", data={"chat_id": chat_id}, files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")})
                     tg_request("sendMessage", {
                         "chat_id": chat_id,
-                        "text": f"⚠️ Анимация получилась слишком сложной ({kb_size:.1f} КБ при лимите Telegram 64 КБ), поэтому Telegram может показать её как файл, а не стикер. Попробуйте более короткую или контрастную гифку."
+                        "text": caption_text,
+                        "reply_markup": build_keyboard(menu_cat, 0, is_animated_src=is_anim)
                     })
-                cat_id, eff_label = ALL_EFFECTS.get(eff_id, ("std", eff_id))
-                if eff_id == "none":
-                    label_show = "🎞 Исходная анимация" if is_anim else eff_label
-                    caption_text = f"{label_show} ({kb_size:.1f} КБ, TGS)"
-                    menu_cat = "std"
-                else:
-                    cat_badge = "🩷 Эмоция" if cat_id == "emo" else "🔵 Обычный"
-                    caption_text = f"{cat_badge}: {eff_label} ({kb_size:.1f} КБ, 60 FPS)"
-                    menu_cat = cat_id
-                tg_request("sendSticker", data={"chat_id": chat_id}, files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")})
-                tg_request("sendMessage", {
-                    "chat_id": chat_id,
-                    "text": caption_text,
-                    "reply_markup": build_keyboard(menu_cat, 0, is_animated_src=is_anim)
-                })
+                finally:
+                    RENDER_SEMAPHORE.release()
     except Exception as e:
-        print("Update handler error:", e)
+        log("Update handler error:", e)
 
 
 def run_bot():
     if not BOT_TOKEN:
+        log("ERROR: BOT_TOKEN is empty!")
         while True:
             time.sleep(60)
+
+    log("Starting bot polling...")
     try:
-        tg_request("deleteWebhook", {"drop_pending_updates": True})
-    except Exception:
-        pass
+        tg_request("deleteWebhook", {"drop_pending_updates": False})
+    except Exception as e:
+        log("deleteWebhook warn:", e)
+
     offset = 0
     while True:
         try:
@@ -316,9 +353,16 @@ def run_bot():
             for upd in updates.get("result", []):
                 offset = upd["update_id"] + 1
                 threading.Thread(target=handle_update, args=(upd,), daemon=True).start()
+        except urllib.error.HTTPError as he:
+            if he.code == 409:
+                log("409 Conflict (another instance running), waiting 4s...")
+                time.sleep(4)
+            else:
+                log("HTTP loop error:", he)
+                time.sleep(2)
         except Exception as e:
-            print("Loop error:", e)
-            time.sleep(1)
+            log("Loop error:", e)
+            time.sleep(2)
 
 
 if __name__ == "__main__":

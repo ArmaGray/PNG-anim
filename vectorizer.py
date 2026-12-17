@@ -23,12 +23,10 @@ def _rgb_lum(rgb):
     return rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114
 
 
-def extract_clean_palette(color_counts, dist_sq_thresh=600, max_colors=24):
+def extract_clean_palette(color_counts, dist_sq_thresh=600, max_colors=20):
     if not color_counts:
         return [(0, 0, 0)]
 
-    # Выделяем редкие, но яркие/акцентные цвета (красный, оранжевый, белый, чёрный),
-    # чтобы маленькие детали (сердечко, язык, блики, обводка) не съедались фоном.
     accent_candidates = []
     for rgb, cnt in color_counts.items():
         sat = _rgb_sat(rgb)
@@ -69,19 +67,20 @@ def extract_clean_palette(color_counts, dist_sq_thresh=600, max_colors=24):
     return res if res else [(0, 0, 0)]
 
 
-def build_shared_palette(frames, max_colors=18, dist_sq_thresh=650):
+def build_shared_palette(frames, max_colors=16, dist_sq_thresh=650):
     all_counts = {}
-    for frm in frames:
+    sample_step = max(1, len(frames) // 8)
+    for frm in frames[::sample_step]:
         rgba = frm.convert("RGBA")
         w, h = rgba.size
         if w == 0 or h == 0:
             continue
-        scale = min(1.0, 220.0 / max(w, h))
+        scale = min(1.0, 140.0 / max(w, h))
         sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
         small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
         _, _, _, sa = small.split()
         rgb_img = small.convert("RGB")
-        q = rgb_img.quantize(colors=max(24, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        q = rgb_img.quantize(colors=max(20, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
         pal_raw = q.getpalette()
         q_px = list(q.getdata())
         a_px = list(sa.getdata())
@@ -96,30 +95,41 @@ def build_shared_palette(frames, max_colors=18, dist_sq_thresh=650):
     return extract_clean_palette(all_counts, dist_sq_thresh=dist_sq_thresh, max_colors=max_colors)
 
 
-def clean_grid_majority(grid, gw, gh, passes=2):
-    cur = [row[:] for row in grid]
+def clean_grid_majority(grid, gw, gh, passes=1):
+    cur = grid
     for _ in range(passes):
         nxt = [row[:] for row in cur]
         for y in range(1, gh - 1):
+            r_prev = cur[y - 1]
+            r_curr = cur[y]
+            r_next = cur[y + 1]
+            nxt_row = nxt[y]
             for x in range(1, gw - 1):
-                c = cur[y][x]
+                c = r_curr[x]
                 if c is None:
                     continue
-                counts = {}
-                same_8 = 0
-                for dy in (-1, 0, 1):
-                    for dx in (-1, 0, 1):
-                        if dy == 0 and dx == 0:
-                            continue
-                        nc = cur[y + dy][x + dx]
+                n0 = r_prev[x - 1]
+                n1 = r_prev[x]
+                n2 = r_prev[x + 1]
+                n3 = r_curr[x - 1]
+                n4 = r_curr[x + 1]
+                n5 = r_next[x - 1]
+                n6 = r_next[x]
+                n7 = r_next[x + 1]
+                same = (
+                    (n0 == c) + (n1 == c) + (n2 == c) +
+                    (n3 == c) + (n4 == c) +
+                    (n5 == c) + (n6 == c) + (n7 == c)
+                )
+                if same <= 1:
+                    counts = {}
+                    for nc in (n0, n1, n2, n3, n4, n5, n6, n7):
                         if nc is not None:
                             counts[nc] = counts.get(nc, 0) + 1
-                            if nc == c:
-                                same_8 += 1
-                if same_8 <= 1 and counts:
-                    best_c, best_w = max(counts.items(), key=lambda item: item[1])
-                    if best_w >= 6:
-                        nxt[y][x] = best_c
+                    if counts:
+                        best_c, best_w = max(counts.items(), key=lambda item: item[1])
+                        if best_w >= 6:
+                            nxt_row[x] = best_c
         cur = nxt
     return cur
 
@@ -131,11 +141,21 @@ def rdp_simplify(points, epsilon):
     dx, dy = end[0] - start[0], end[1] - start[1]
     norm = math.hypot(dx, dy)
     max_dist, index = -1.0, -1
-    for i in range(1, len(points) - 1):
-        px, py = points[i]
-        dist = math.hypot(px - start[0], py - start[1]) if norm == 0 else abs(dy * px - dx * py + end[0] * start[1] - end[1] * start[0]) / norm
-        if dist > max_dist:
-            max_dist, index = dist, i
+    if norm == 0:
+        sx, sy = start
+        for i in range(1, len(points) - 1):
+            px, py = points[i]
+            dist = math.hypot(px - sx, py - sy)
+            if dist > max_dist:
+                max_dist, index = dist, i
+    else:
+        inv_norm = 1.0 / norm
+        c_term = end[0] * start[1] - end[1] * start[0]
+        for i in range(1, len(points) - 1):
+            px, py = points[i]
+            dist = abs(dy * px - dx * py + c_term) * inv_norm
+            if dist > max_dist:
+                max_dist, index = dist, i
     if max_dist > epsilon:
         return rdp_simplify(points[:index + 1], epsilon)[:-1] + rdp_simplify(points[index:], epsilon)
     return [start, end]
@@ -145,7 +165,7 @@ def simplify_closed_polygon(poly, epsilon):
     if len(poly) < 4:
         return poly
     p0 = poly[0]
-    split_idx = max(range(1, len(poly)), key=lambda i: math.hypot(poly[i][0] - p0[0], poly[i][1] - p0[1]))
+    split_idx = max(range(1, len(poly)), key=lambda i: (poly[i][0] - p0[0]) ** 2 + (poly[i][1] - p0[1]) ** 2)
     if split_idx == 0:
         return poly
     p1 = rdp_simplify(poly[:split_idx + 1], epsilon)
@@ -154,37 +174,35 @@ def simplify_closed_polygon(poly, epsilon):
     return res if len(res) >= 3 else poly
 
 
-def smooth_diagonal_stairs(pts, iterations=7, alpha=0.48):
+def smooth_diagonal_stairs(pts, iterations=4, alpha=0.48):
     res = list(pts)
+    one_minus = 1.0 - alpha
+    half_alpha = 0.5 * alpha
     for _ in range(iterations):
         n = len(res)
         if n < 4:
             break
         nxt = []
         for i in range(n):
-            p_prev = res[(i - 1) % n]
+            p_prev = res[i - 1]
             p0 = res[i]
             p_next = res[(i + 1) % n]
             v1x, v1y = p0[0] - p_prev[0], p0[1] - p_prev[1]
             v2x, v2y = p_next[0] - p0[0], p_next[1] - p0[1]
-            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-            is_sharp = False
-            if l1 > 0 and l2 > 0:
-                cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                # Сохраняем только действительно острые кончики (уши), а ступеньки 90° сглаживаем
-                if cos_a < -0.35:
-                    is_sharp = True
-            if is_sharp:
+            l1 = math.hypot(v1x, v1y)
+            l2 = math.hypot(v2x, v2y)
+            if l1 > 0 and l2 > 0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.35:
                 nxt.append(p0)
             else:
-                mx = 0.5 * (p_prev[0] + p_next[0])
-                my = 0.5 * (p_prev[1] + p_next[1])
-                nxt.append((p0[0] * (1.0 - alpha) + mx * alpha, p0[1] * (1.0 - alpha) + my * alpha))
+                nxt.append((
+                    p0[0] * one_minus + (p_prev[0] + p_next[0]) * half_alpha,
+                    p0[1] * one_minus + (p_prev[1] + p_next[1]) * half_alpha
+                ))
         res = nxt
     return res
 
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.50, smooth_iters=7, round_digits=1):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.55, smooth_iters=4, round_digits=1):
     segments = {}
 
     def add_seg(p1, p2):
@@ -192,15 +210,19 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.50, s
             segments.setdefault(p1, []).append(p2)
 
     for y in range(h + 1):
+        row_above = mask[y - 1] if y > 0 else None
+        row_below = mask[y] if y < h else None
+        y2 = 2 * y
         for x in range(w + 1):
-            tl = 1 if (x > 0 and y > 0 and mask[y - 1][x - 1]) else 0
-            tr = 1 if (x < w and y > 0 and mask[y - 1][x]) else 0
-            br = 1 if (x < w and y < h and mask[y][x]) else 0
-            bl = 1 if (x > 0 and y < h and mask[y][x - 1]) else 0
+            tl = 1 if (row_above is not None and x > 0 and row_above[x - 1]) else 0
+            tr = 1 if (row_above is not None and x < w and row_above[x]) else 0
+            br = 1 if (row_below is not None and x < w and row_below[x]) else 0
+            bl = 1 if (row_below is not None and x > 0 and row_below[x - 1]) else 0
             idx = (tl << 3) | (tr << 2) | (br << 1) | bl
             if idx == 0 or idx == 15:
                 continue
-            top, right, bottom, left = (2 * x + 1, 2 * y), (2 * x + 2, 2 * y + 1), (2 * x + 1, 2 * y + 2), (2 * x, 2 * y + 1)
+            x2 = 2 * x
+            top, right, bottom, left = (x2 + 1, y2), (x2 + 2, y2 + 1), (x2 + 1, y2 + 2), (x2, y2 + 1)
             if idx == 1:
                 add_seg(left, bottom)
             elif idx == 2:
@@ -248,7 +270,7 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.50, s
                 break
             chain.append(nxt)
             curr = nxt
-            if len(chain) > 35000:
+            if len(chain) > 25000:
                 break
         if len(chain) >= 4:
             pts = [((p[0] - 1) * 0.5, (p[1] - 1) * 0.5) for p in chain]
@@ -266,13 +288,13 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.50, s
 
 def vectorize_pil_image(
     im,
-    grid_size=512,
-    max_colors=24,
-    epsilon=0.48,
+    grid_size=380,
+    max_colors=20,
+    epsilon=0.52,
     target_max=488.0,
     fixed_box=None,
-    smooth_iters=7,
-    passes=2,
+    smooth_iters=4,
+    passes=1,
     round_digits=1,
     fixed_palette=None,
     median_clean=False
@@ -283,11 +305,11 @@ def vectorize_pil_image(
         return []
 
     if fixed_box is None:
-        up_scale = max(1.0, 640.0 / max(w0, h0))
+        up_scale = max(1.0, 512.0 / max(w0, h0))
         if up_scale > 1.05:
             im = im.resize((int(w0 * up_scale), int(h0 * up_scale)), Image.Resampling.BICUBIC)
         r_ch, g_ch, b_ch, a_ch = im.split()
-        a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=0.7))
+        a_ch = a_ch.filter(ImageFilter.GaussianBlur(radius=0.6))
         a_ch = a_ch.point(lambda p: 255 if p >= 175 else 0)
         im = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
         bbox = im.getbbox()
@@ -309,7 +331,6 @@ def vectorize_pil_image(
 
     small = im.resize((gw, gh), Image.Resampling.BILINEAR)
     _, _, _, sa = small.split()
-    sa = sa.filter(ImageFilter.GaussianBlur(radius=0.5))
     rgb_img = small.convert("RGB")
     if median_clean:
         rgb_img = rgb_img.filter(ImageFilter.MedianFilter(size=3))
@@ -320,14 +341,14 @@ def vectorize_pil_image(
     if fixed_palette is not None:
         palette = fixed_palette
     else:
-        quantized = rgb_img.quantize(colors=max(24, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        quantized = rgb_img.quantize(colors=max(20, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
         pal_raw = quantized.getpalette()
         q_pixels = list(quantized.getdata())
         all_counts = {}
         for idx_p, a_val in enumerate(a_pixels):
             if a_val < 175:
                 continue
-            c_idx = q_pixels[idx_p]
+            c_idx = q_px = q_pixels[idx_p]
             rgb = (pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
         if not all_counts:
@@ -352,25 +373,25 @@ def vectorize_pil_image(
     grid = [[None] * gw for _ in range(gh)]
     for y in range(gh):
         row_off = y * gw
+        row_g = grid[y]
         for x in range(gw):
             idx_p = row_off + x
             if a_pixels[idx_p] >= 175:
                 r, g, b = rgb_pixels[idx_p]
-                grid[y][x] = nearest_pal_idx(r, g, b)
+                row_g[x] = nearest_pal_idx(r, g, b)
 
     if passes > 0:
         grid = clean_grid_majority(grid, gw, gh, passes=passes)
 
     used_indices = {}
     for y in range(gh):
-        for x in range(gw):
-            c_idx = grid[y][x]
+        for c_idx in grid[y]:
             if c_idx is not None:
                 used_indices[c_idx] = used_indices.get(c_idx, 0) + 1
     if not used_indices:
         return []
 
-    min_area = max(2, int(gw * gh * 0.00025))
+    min_area = max(2, int(gw * gh * 0.0003))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
         key=lambda item: item[1],
@@ -389,13 +410,13 @@ def vectorize_pil_image(
     scale_x = final_w / gw
     scale_y = final_h / gh
     shapes_items = []
-    all_foreground_mask = [[1 if grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
+    all_foreground_mask = [[1 if c is not None else 0 for c in row] for row in grid]
 
     layers_to_build = [(base_idx, all_foreground_mask)]
     for c_idx, _ in sorted_colors:
         if c_idx == base_idx:
             continue
-        raw_mask = [[1 if grid[y][x] == c_idx else 0 for x in range(gw)] for y in range(gh)]
+        raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
         layers_to_build.append((c_idx, raw_mask))
 
     for c_idx, mask in reversed(layers_to_build):
@@ -417,9 +438,9 @@ def vectorize_pil_image(
     return shapes_items
 
 
-def vectorize_high_quality(img_bytes, grid_size=512, max_colors=24, epsilon=0.45, target_max=488.0, round_digits=1):
+def vectorize_high_quality(img_bytes, grid_size=400, max_colors=22, epsilon=0.48, target_max=488.0, round_digits=1):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, round_digits=round_digits, median_clean=False)
+    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=5, passes=1, round_digits=round_digits, median_clean=False)
 
 
 def remove_solid_bg_if_opaque(frames):
@@ -458,7 +479,7 @@ def remove_solid_bg_if_opaque(frames):
     return cleaned
 
 
-def extract_animation_frames(raw_bytes, is_video=False, max_frames=24):
+def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
     frames = []
     durations_ms = []
 
@@ -468,12 +489,14 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=24):
         meta = iio.immeta(raw_bytes, plugin="pyav")
         fps = float(meta.get("fps") or 24.0)
         step_ms = 1000.0 / max(1.0, fps)
-        for arr in iio.imiter(raw_bytes, plugin="pyav"):
+        for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
+            if idx >= 90:
+                break
             frames.append(Image.fromarray(arr).convert("RGBA"))
             durations_ms.append(step_ms)
     else:
         im = Image.open(io.BytesIO(raw_bytes))
-        n_frames = getattr(im, "n_frames", 1)
+        n_frames = min(90, getattr(im, "n_frames", 1))
         for idx in range(n_frames):
             im.seek(idx)
             frames.append(im.convert("RGBA").copy())
@@ -620,18 +643,16 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 union_box[3] = max(union_box[3], b[3])
     fixed_box = tuple(union_box) if union_box else None
 
-    shared_pal_18 = build_shared_palette(frames, max_colors=18, dist_sq_thresh=650)
-    shared_pal_14 = build_shared_palette(frames, max_colors=14, dist_sq_thresh=850)
-    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1150)
+    shared_pal_16 = build_shared_palette(frames, max_colors=16, dist_sq_thresh=650)
+    shared_pal_12 = build_shared_palette(frames, max_colors=12, dist_sq_thresh=900)
+    shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1250)
 
     presets = [
-        (len(frames), 320, shared_pal_18, 0.55, 1),
-        (min(len(frames), 18), 260, shared_pal_18, 0.70, 1),
-        (min(len(frames), 15), 220, shared_pal_14, 0.85, 1),
-        (min(len(frames), 12), 185, shared_pal_14, 1.05, 1),
-        (min(len(frames), 10), 150, shared_pal_10, 1.25, 0),
-        (min(len(frames), 8), 115, shared_pal_10, 1.60, 0),
-        (min(len(frames), 6), 88, shared_pal_10, 2.00, 0),
+        (len(frames), 210, shared_pal_16, 0.70, 1),
+        (min(len(frames), 14), 175, shared_pal_16, 0.85, 1),
+        (min(len(frames), 12), 145, shared_pal_12, 1.05, 0),
+        (min(len(frames), 9), 115, shared_pal_12, 1.35, 0),
+        (min(len(frames), 7), 90, shared_pal_9, 1.75, 0),
     ]
 
     best_tgs = None
@@ -664,8 +685,8 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 epsilon=eps,
                 target_max=target_max,
                 fixed_box=fixed_box,
-                smooth_iters=7,
-                passes=2,
+                smooth_iters=4,
+                passes=1,
                 round_digits=r_digits,
                 fixed_palette=pal_use,
                 median_clean=False
@@ -721,11 +742,10 @@ def generate_tgs(source_entry, effect_id):
     total_frames = 120
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
     presets = [
-        (512, 28, 0.42, 1),
-        (460, 22, 0.55, 1),
-        (400, 16, 0.75, 1),
-        (340, 12, 0.95, 0),
-        (280, 9, 1.25, 0),
+        (400, 22, 0.48, 1),
+        (350, 18, 0.60, 1),
+        (300, 14, 0.80, 1),
+        (250, 11, 1.05, 0),
     ]
     target_max = 512.0 if effect_id == "none" else 488.0
 
