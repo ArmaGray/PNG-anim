@@ -160,6 +160,52 @@ def clean_grid_majority(grid, gw, gh, protected_indices=None, passes=2):
     return cur
 
 
+def clean_outer_fringe_colors(grid, gw, gh, dark_indices, white_indices):
+    """Заменяет тонкую размытую светлую/мутную кайму (1-2 px) на внешнем краю на цвет соседней заливки."""
+    cur = [row[:] for row in grid]
+    for _ in range(2):
+        nxt = [row[:] for row in cur]
+        for y in range(1, gh - 1):
+            r_prev = cur[y - 1]
+            r_curr = cur[y]
+            r_next = cur[y + 1]
+            nxt_row = nxt[y]
+            for x in range(1, gw - 1):
+                c = r_curr[x]
+                if c is None or c in dark_indices:
+                    continue
+                # Проверяем, касается ли пиксель пустого прозрачного фона
+                touches_bg = (
+                    r_prev[x] is None or r_next[x] is None or
+                    r_curr[x - 1] is None or r_curr[x + 1] is None
+                )
+                if not touches_bg:
+                    continue
+                # Считаем, сколько таких же пикселей рядом (если <= 3, это тонкая мутная кайма/антиалиасинг)
+                same_8 = (
+                    (r_prev[x - 1] == c) + (r_prev[x] == c) + (r_prev[x + 1] == c) +
+                    (r_curr[x - 1] == c) + (r_curr[x + 1] == c) +
+                    (r_next[x - 1] == c) + (r_next[x] == c) + (r_next[x + 1] == c)
+                )
+                if same_8 <= 3:
+                    inner_counts = {}
+                    for nc in (
+                        r_prev[x - 1], r_prev[x], r_prev[x + 1],
+                        r_curr[x - 1], r_curr[x + 1],
+                        r_next[x - 1], r_next[x], r_next[x + 1]
+                    ):
+                        if nc is not None and nc != c and nc not in white_indices:
+                            inner_counts[nc] = inner_counts.get(nc, 0) + 1
+                    if inner_counts:
+                        best_c, best_w = max(inner_counts.items(), key=lambda item: item[1])
+                        if best_w >= 2:
+                            nxt_row[x] = best_c
+                    elif c in white_indices and same_8 <= 1:
+                        nxt_row[x] = None
+        cur = nxt
+    return cur
+
+
 def dilate_mask_4(mask, w, h):
     out = [row[:] for row in mask]
     for y in range(h):
@@ -476,15 +522,19 @@ def vectorize_pil_image(
         for x in range(gw):
             idx_p = row_off + x
             a_val = a_pixels[idx_p]
-            if a_val >= 175:
+            # Отсекаем размытую полупрозрачную кайму по внешнему краю
+            if a_val >= 195:
                 r, g, b = rgb_pixels[idx_p]
                 lum = r * 0.299 + g * 0.587 + b * 0.114
-                if a_val < 210 and lum > 220:
+                if a_val < 230 and lum > 195:
                     continue
                 row_g[x] = nearest_pal_idx(r, g, b)
 
     if passes > 0:
         grid = clean_grid_majority(grid, gw, gh, protected_indices=(dark_pal_indices | white_pal_indices), passes=passes)
+
+    # Поглощаем тонкую мутную/белёсую кайму (1-2 px) по внешнему краю цветных фигур (звёздочек и т.д.)
+    grid = clean_outer_fringe_colors(grid, gw, gh, dark_pal_indices, white_pal_indices)
 
     if dark_pal_indices:
         main_dark_idx = min(dark_pal_indices, key=lambda c: _rgb_lum(palette[c]))
