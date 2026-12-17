@@ -612,7 +612,7 @@ def remove_solid_bg_if_opaque(frames):
     return cleaned
 
 
-def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
+def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
     frames = []
     durations_ms = []
 
@@ -621,8 +621,8 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
             raise RuntimeError("imageio не установлен для чтения MP4/WebM анимаций")
         meta = iio.immeta(raw_bytes, plugin="pyav")
         fps = float(meta.get("fps") or 30.0)
-        # Золотая середина между 1.0 (было медленно) и 0.5 (стало быстро) -> коэффициент 0.75
-        step_ms = (1000.0 / max(1.0, fps)) * 0.75
+        # Чуть быстрее чем 0.75 (коэффициент 0.65)
+        step_ms = (1000.0 / max(1.0, fps)) * 0.65
         for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
             if idx >= 90:
                 break
@@ -634,19 +634,19 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
         for idx in range(n_frames):
             im.seek(idx)
             frames.append(im.convert("RGBA").copy())
-            raw_dur = float(im.info.get("duration", 35) or 35)
+            raw_dur = float(im.info.get("duration", 32) or 32)
             if raw_dur < 15:
-                raw_dur = 32.0
+                raw_dur = 28.0
             else:
-                raw_dur *= 0.75
+                raw_dur *= 0.65
             durations_ms.append(raw_dur)
 
     if not frames:
-        return [], 48
+        return [], 42
 
     total_ms = sum(durations_ms)
-    total_ms = max(220.0, min(2800.0, total_ms))
-    total_lottie_frames = max(14, min(168, int(round((total_ms / 1000.0) * 60.0))))
+    total_ms = max(200.0, min(2600.0, total_ms))
+    total_lottie_frames = max(13, min(156, int(round((total_ms / 1000.0) * 60.0))))
 
     if len(frames) > max_frames:
         step = len(frames) / float(max_frames)
@@ -785,11 +785,12 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
     shared_pal_11 = build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400)
     shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1750)
 
+    # Увеличено число кадров на старте (до 15–13) для максимально плавного движения
     presets = [
-        (min(len(frames), 11), 230, shared_pal_11, 0.30, 1),
-        (min(len(frames), 10), 210, shared_pal_11, 0.34, 0),
-        (min(len(frames), 9), 190, shared_pal_9, 0.38, 0),
-        (min(len(frames), 8), 170, shared_pal_9, 0.42, 0),
+        (min(len(frames), 15), 215, shared_pal_11, 0.30, 1),
+        (min(len(frames), 13), 205, shared_pal_11, 0.32, 0),
+        (min(len(frames), 11), 195, shared_pal_11, 0.35, 0),
+        (min(len(frames), 9), 180, shared_pal_9, 0.38, 0),
     ]
 
     best_tgs = None
