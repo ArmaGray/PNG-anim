@@ -67,7 +67,7 @@ def extract_clean_palette(color_counts, dist_sq_thresh=600, max_colors=20):
     return res if res else [(0, 0, 0)]
 
 
-def build_shared_palette(frames, max_colors=16, dist_sq_thresh=650):
+def build_shared_palette(frames, max_colors=18, dist_sq_thresh=600):
     all_counts = {}
     sample_step = max(1, len(frames) // 8)
     for frm in frames[::sample_step]:
@@ -75,12 +75,12 @@ def build_shared_palette(frames, max_colors=16, dist_sq_thresh=650):
         w, h = rgba.size
         if w == 0 or h == 0:
             continue
-        scale = min(1.0, 140.0 / max(w, h))
+        scale = min(1.0, 160.0 / max(w, h))
         sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
         small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
         _, _, _, sa = small.split()
         rgb_img = small.convert("RGB")
-        q = rgb_img.quantize(colors=max(20, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        q = rgb_img.quantize(colors=max(24, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
         pal_raw = q.getpalette()
         q_px = list(q.getdata())
         a_px = list(sa.getdata())
@@ -174,7 +174,7 @@ def simplify_closed_polygon(poly, epsilon):
     return res if len(res) >= 3 else poly
 
 
-def smooth_diagonal_stairs(pts, iterations=4, alpha=0.48):
+def smooth_diagonal_stairs(pts, iterations=6, alpha=0.48):
     res = list(pts)
     one_minus = 1.0 - alpha
     half_alpha = 0.5 * alpha
@@ -191,7 +191,7 @@ def smooth_diagonal_stairs(pts, iterations=4, alpha=0.48):
             v2x, v2y = p_next[0] - p0[0], p_next[1] - p0[1]
             l1 = math.hypot(v1x, v1y)
             l2 = math.hypot(v2x, v2y)
-            if l1 > 0 and l2 > 0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.35:
+            if l1 > 0 and l2 > 0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.55:
                 nxt.append(p0)
             else:
                 nxt.append((
@@ -202,7 +202,7 @@ def smooth_diagonal_stairs(pts, iterations=4, alpha=0.48):
     return res
 
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.55, smooth_iters=4, round_digits=1):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.35, smooth_iters=6, round_digits=1):
     segments = {}
 
     def add_seg(p1, p2):
@@ -290,10 +290,10 @@ def vectorize_pil_image(
     im,
     grid_size=380,
     max_colors=20,
-    epsilon=0.52,
+    epsilon=0.35,
     target_max=488.0,
     fixed_box=None,
-    smooth_iters=4,
+    smooth_iters=6,
     passes=1,
     round_digits=1,
     fixed_palette=None,
@@ -348,7 +348,7 @@ def vectorize_pil_image(
         for idx_p, a_val in enumerate(a_pixels):
             if a_val < 175:
                 continue
-            c_idx = q_px = q_pixels[idx_p]
+            c_idx = q_pixels[idx_p]
             rgb = (pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
         if not all_counts:
@@ -391,7 +391,7 @@ def vectorize_pil_image(
     if not used_indices:
         return []
 
-    min_area = max(2, int(gw * gh * 0.0003))
+    min_area = max(2, int(gw * gh * 0.00025))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area],
         key=lambda item: item[1],
@@ -438,9 +438,9 @@ def vectorize_pil_image(
     return shapes_items
 
 
-def vectorize_high_quality(img_bytes, grid_size=400, max_colors=22, epsilon=0.48, target_max=488.0, round_digits=1):
+def vectorize_high_quality(img_bytes, grid_size=400, max_colors=22, epsilon=0.32, target_max=488.0, round_digits=1):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=5, passes=1, round_digits=round_digits, median_clean=False)
+    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=6, passes=1, round_digits=round_digits, median_clean=False)
 
 
 def remove_solid_bg_if_opaque(frames):
@@ -643,16 +643,18 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 union_box[3] = max(union_box[3], b[3])
     fixed_box = tuple(union_box) if union_box else None
 
-    shared_pal_16 = build_shared_palette(frames, max_colors=16, dist_sq_thresh=650)
-    shared_pal_12 = build_shared_palette(frames, max_colors=12, dist_sq_thresh=900)
-    shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1250)
+    shared_pal_18 = build_shared_palette(frames, max_colors=18, dist_sq_thresh=600)
+    shared_pal_14 = build_shared_palette(frames, max_colors=14, dist_sq_thresh=800)
+    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1100)
 
+    # Важно: epsilon задаётся в пикселях сетки grid_sz, поэтому он должен быть маленьким (0.32..0.60),
+    # чтобы плавные дуги головы и ушей не превращались в ломаные многоугольники!
     presets = [
-        (len(frames), 210, shared_pal_16, 0.70, 1),
-        (min(len(frames), 14), 175, shared_pal_16, 0.85, 1),
-        (min(len(frames), 12), 145, shared_pal_12, 1.05, 0),
-        (min(len(frames), 9), 115, shared_pal_12, 1.35, 0),
-        (min(len(frames), 7), 90, shared_pal_9, 1.75, 0),
+        (len(frames), 220, shared_pal_18, 0.32, 1),
+        (min(len(frames), 14), 190, shared_pal_18, 0.36, 1),
+        (min(len(frames), 12), 165, shared_pal_14, 0.42, 1),
+        (min(len(frames), 10), 140, shared_pal_14, 0.48, 0),
+        (min(len(frames), 8), 115, shared_pal_10, 0.55, 0),
     ]
 
     best_tgs = None
@@ -685,7 +687,7 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 epsilon=eps,
                 target_max=target_max,
                 fixed_box=fixed_box,
-                smooth_iters=4,
+                smooth_iters=6,
                 passes=1,
                 round_digits=r_digits,
                 fixed_palette=pal_use,
@@ -742,10 +744,10 @@ def generate_tgs(source_entry, effect_id):
     total_frames = 120
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
     presets = [
-        (400, 22, 0.48, 1),
-        (350, 18, 0.60, 1),
-        (300, 14, 0.80, 1),
-        (250, 11, 1.05, 0),
+        (420, 22, 0.30, 1),
+        (360, 18, 0.36, 1),
+        (310, 14, 0.44, 1),
+        (260, 11, 0.55, 0),
     ]
     target_max = 512.0 if effect_id == "none" else 488.0
 
