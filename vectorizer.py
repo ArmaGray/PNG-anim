@@ -612,7 +612,7 @@ def remove_solid_bg_if_opaque(frames):
     return cleaned
 
 
-def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
+def extract_animation_frames(raw_bytes, is_video=False, max_frames=24):
     frames = []
     durations_ms = []
 
@@ -621,34 +621,32 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
             raise RuntimeError("imageio не установлен для чтения MP4/WebM анимаций")
         meta = iio.immeta(raw_bytes, plugin="pyav")
         fps = float(meta.get("fps") or 30.0)
-        step_ms = (1000.0 / max(1.0, fps)) * 0.68
+        # Используем 100% реальный FPS видео без искажения длительности цикла!
+        step_ms = 1000.0 / max(1.0, fps)
         for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
-            if idx >= 90:
+            if idx >= 120:
                 break
             frames.append(Image.fromarray(arr).convert("RGBA"))
             durations_ms.append(step_ms)
     else:
         im = Image.open(io.BytesIO(raw_bytes))
-        n_frames = min(90, getattr(im, "n_frames", 1))
+        n_frames = min(120, getattr(im, "n_frames", 1))
         for idx in range(n_frames):
             im.seek(idx)
             frames.append(im.convert("RGBA").copy())
-            raw_dur = float(im.info.get("duration", 32) or 32)
+            raw_dur = float(im.info.get("duration", 40) or 40)
             if raw_dur < 15:
-                raw_dur = 28.0
-            else:
-                raw_dur *= 0.68
+                raw_dur = 33.3
             durations_ms.append(raw_dur)
 
     if not frames:
-        return [], 45
+        return [], 60
 
     total_ms = sum(durations_ms)
-    total_ms = max(210.0, min(2600.0, total_ms))
-    total_lottie_frames = max(14, min(156, int(round((total_ms / 1000.0) * 60.0))))
+    total_ms = max(200.0, min(3000.0, total_ms))
+    total_lottie_frames = max(14, min(180, int(round((total_ms / 1000.0) * 60.0))))
 
     if len(frames) > max_frames:
-        # Равномерная выборка по центрам интервалов исключает рывки (ускорение/замедление) на стыке цикла
         n_src = len(frames)
         picked = [frames[min(n_src - 1, int(((i + 0.5) * n_src) / float(max_frames)))] for i in range(max_frames)]
         frames = picked
@@ -766,7 +764,6 @@ def wrap_lottie_with_effect(base_lottie, effect_id):
 
 
 def build_animated_gif_tgs(frames, total_frames, effect_id):
-    pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
     target_max = 512.0 if effect_id == "none" else 488.0
 
     union_box = None
@@ -785,11 +782,13 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
     shared_pal_11 = build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400)
     shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1750)
 
+    # Возвращаем пресет с высокой сеткой (230 -> 210), который давал 50.3 КБ на видео,
+    # и плавным шагом кадров по реальной длительности (без искажения)
     presets = [
-        (min(len(frames), 14), 215, shared_pal_11, 0.30, 1),
-        (min(len(frames), 12), 205, shared_pal_11, 0.32, 0),
-        (min(len(frames), 10), 195, shared_pal_11, 0.35, 0),
-        (min(len(frames), 9), 180, shared_pal_9, 0.38, 0),
+        (min(len(frames), 14), 225, shared_pal_11, 0.30, 1),
+        (min(len(frames), 12), 210, shared_pal_11, 0.33, 0),
+        (min(len(frames), 10), 195, shared_pal_11, 0.36, 0),
+        (min(len(frames), 9), 180, shared_pal_9, 0.40, 0),
     ]
 
     best_tgs = None
@@ -801,8 +800,6 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
             sub_frames = frames
 
         n_f = len(sub_frames)
-        # Подгоняем общее число кадров композиции под кратность числу выбранных кадров,
-        # чтобы КАЖДЫЙ кадр показывался строго одинаковое число тиков без неравномерного ускорения/замедления!
         ticks_per_frame = max(2, int(round(total_frames / float(max(1, n_f)))))
         aligned_total = ticks_per_frame * n_f
         pos_kf_use, scale_kf_use, rot_kf_use, op_kf_use = build_keyframes(effect_id, aligned_total)
