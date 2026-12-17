@@ -187,16 +187,12 @@ def thicken_dark_lines_in_grid(grid, gw, gh, dark_indices, base_dark_idx):
         return grid
     out = [row[:] for row in grid]
     for y in range(1, gh - 1):
-        r_prev = grid[y - 1]
         r_curr = grid[y]
-        r_next = grid[y + 1]
         out_row = out[y]
         for x in range(1, gw - 1):
             c = r_curr[x]
             if c is None or c in dark_indices:
                 continue
-            # Расширяем контур только если соседний тёмный пиксель сам имеет хотя бы 2 тёмных соседа
-            # (защита от раздувания случайных одиночных точек)
             has_solid_dark_neighbor = False
             for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
                 if grid[ny][nx] in dark_indices:
@@ -495,7 +491,6 @@ def vectorize_pil_image(
     if passes > 0:
         grid = clean_grid_majority(grid, gw, gh, protected_indices=(dark_pal_indices | white_pal_indices), passes=passes)
 
-    # Утолщаем внутренние чёрные линии на 1px, чтобы они уверенно перекрывали стыки и нахлёст цветных слоёв
     if dark_pal_indices:
         main_dark_idx = min(dark_pal_indices, key=lambda c: _rgb_lum(palette[c]))
         grid = thicken_dark_lines_in_grid(grid, gw, gh, dark_pal_indices, main_dark_idx)
@@ -536,9 +531,12 @@ def vectorize_pil_image(
         non_dark = [(c, cnt) for c, cnt in sorted_colors if c != base_idx]
         non_dark.sort(key=lambda item: item[1], reverse=True)
 
+        # БЕЛЫЕ УЧАСТКИ (блик на лбу и белые уголки снизу) теперь тоже слегка подкладываются (dilate_mask_4)
+        # под соседние цветные заливки (голубой и жёлтый), чтобы между белым и голубым/жёлтым
+        # больше не просвечивала нижняя чёрная подложка!
         for idx_nd, (c_idx, _) in enumerate(non_dark):
             raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
-            if idx_nd < 2 and len(non_dark) > 1 and c_idx not in white_pal_indices:
+            if (idx_nd < 2 or c_idx in white_pal_indices) and len(non_dark) > 1:
                 dil = dilate_mask_4(raw_mask, gw, gh)
                 merged_mask = [
                     [
@@ -641,14 +639,20 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
         for idx in range(n_frames):
             im.seek(idx)
             frames.append(im.convert("RGBA").copy())
-            durations_ms.append(float(im.info.get("duration", 60) or 60))
+            # В GIF/WebP задержка 0 или 10 мс в браузерах/Telegram приводится к стандартному темпу (~40-50 мс),
+            # а искусственное растягивание замедляет анимацию вдвое. Берём реальную длительность без лишнего торможения.
+            raw_dur = float(im.info.get("duration", 40) or 40)
+            if raw_dur < 20:
+                raw_dur = 40.0
+            durations_ms.append(raw_dur)
 
     if not frames:
-        return [], 120
+        return [], 60
 
     total_ms = sum(durations_ms)
-    total_ms = max(400.0, min(3000.0, total_ms))
-    total_lottie_frames = max(30, min(180, int(round((total_ms / 1000.0) * 60.0))))
+    # Сохраняем точную оригинальную скорость (без принудительного замедления коротких циклов)
+    total_ms = max(250.0, min(3000.0, total_ms))
+    total_lottie_frames = max(16, min(180, int(round((total_ms / 1000.0) * 60.0))))
 
     if len(frames) > max_frames:
         step = len(frames) / float(max_frames)
@@ -710,8 +714,8 @@ def wrap_lottie_with_effect(base_lottie, effect_id):
     orig_op = int(base_lottie.get("op", 120) or 120)
     orig_ip = int(base_lottie.get("ip", 0) or 0)
     orig_fr = float(base_lottie.get("fr", 60) or 60)
-    dur_sec = max(0.5, min(3.0, (orig_op - orig_ip) / orig_fr))
-    total_frames = max(30, min(180, int(round(dur_sec * 60.0))))
+    dur_sec = max(0.3, min(3.0, (orig_op - orig_ip) / orig_fr))
+    total_frames = max(18, min(180, int(round(dur_sec * 60.0))))
 
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
     orig_w = float(base_lottie.get("w", 512) or 512)
