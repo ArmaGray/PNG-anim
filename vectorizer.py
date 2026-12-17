@@ -621,8 +621,7 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
             raise RuntimeError("imageio не установлен для чтения MP4/WebM анимаций")
         meta = iio.immeta(raw_bytes, plugin="pyav")
         fps = float(meta.get("fps") or 30.0)
-        # Чуть быстрее чем 0.75 (коэффициент 0.65)
-        step_ms = (1000.0 / max(1.0, fps)) * 0.65
+        step_ms = (1000.0 / max(1.0, fps)) * 0.68
         for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
             if idx >= 90:
                 break
@@ -638,19 +637,20 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
             if raw_dur < 15:
                 raw_dur = 28.0
             else:
-                raw_dur *= 0.65
+                raw_dur *= 0.68
             durations_ms.append(raw_dur)
 
     if not frames:
-        return [], 42
+        return [], 45
 
     total_ms = sum(durations_ms)
-    total_ms = max(200.0, min(2600.0, total_ms))
-    total_lottie_frames = max(13, min(156, int(round((total_ms / 1000.0) * 60.0))))
+    total_ms = max(210.0, min(2600.0, total_ms))
+    total_lottie_frames = max(14, min(156, int(round((total_ms / 1000.0) * 60.0))))
 
     if len(frames) > max_frames:
-        step = len(frames) / float(max_frames)
-        picked = [frames[int(i * step)] for i in range(max_frames)]
+        # Равномерная выборка по центрам интервалов исключает рывки (ускорение/замедление) на стыке цикла
+        n_src = len(frames)
+        picked = [frames[min(n_src - 1, int(((i + 0.5) * n_src) / float(max_frames)))] for i in range(max_frames)]
         frames = picked
 
     frames = remove_solid_bg_if_opaque(frames)
@@ -785,33 +785,38 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
     shared_pal_11 = build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400)
     shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1750)
 
-    # Увеличено число кадров на старте (до 15–13) для максимально плавного движения
     presets = [
-        (min(len(frames), 15), 215, shared_pal_11, 0.30, 1),
-        (min(len(frames), 13), 205, shared_pal_11, 0.32, 0),
-        (min(len(frames), 11), 195, shared_pal_11, 0.35, 0),
+        (min(len(frames), 14), 215, shared_pal_11, 0.30, 1),
+        (min(len(frames), 12), 205, shared_pal_11, 0.32, 0),
+        (min(len(frames), 10), 195, shared_pal_11, 0.35, 0),
         (min(len(frames), 9), 180, shared_pal_9, 0.38, 0),
     ]
 
     best_tgs = None
     for max_f, grid_sz, pal_use, eps, r_digits in presets:
-        if len(frames) > max_f:
-            step = len(frames) / float(max_f)
-            sub_frames = [frames[int(i * step)] for i in range(max_f)]
+        n_src = len(frames)
+        if n_src > max_f:
+            sub_frames = [frames[min(n_src - 1, int(((i + 0.5) * n_src) / float(max_f)))] for i in range(max_f)]
         else:
             sub_frames = frames
 
         n_f = len(sub_frames)
+        # Подгоняем общее число кадров композиции под кратность числу выбранных кадров,
+        # чтобы КАЖДЫЙ кадр показывался строго одинаковое число тиков без неравномерного ускорения/замедления!
+        ticks_per_frame = max(2, int(round(total_frames / float(max(1, n_f)))))
+        aligned_total = ticks_per_frame * n_f
+        pos_kf_use, scale_kf_use, rot_kf_use, op_kf_use = build_keyframes(effect_id, aligned_total)
+
         ctrl_layer = {
             "ddd": 0, "ind": 9999, "ty": 3, "nm": "anim_controller", "sr": 1,
             "ks": {
-                "o": {"a": 1, "k": op_kf},
-                "r": {"a": 1, "k": rot_kf},
-                "p": {"a": 1, "k": pos_kf},
+                "o": {"a": 1, "k": op_kf_use},
+                "r": {"a": 1, "k": rot_kf_use},
+                "p": {"a": 1, "k": pos_kf_use},
                 "a": {"a": 0, "k": [256, 256]},
-                "s": {"a": 1, "k": scale_kf}
+                "s": {"a": 1, "k": scale_kf_use}
             },
-            "ao": 0, "ip": 0, "op": total_frames, "st": 0, "bm": 0
+            "ao": 0, "ip": 0, "op": aligned_total, "st": 0, "bm": 0
         }
 
         layers = [ctrl_layer]
@@ -839,10 +844,8 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                     ]
                 }]
 
-            ip_f = int(round((idx * total_frames) / float(n_f)))
-            op_f = int(round(((idx + 1) * total_frames) / float(n_f)))
-            if op_f <= ip_f:
-                op_f = ip_f + 1
+            ip_f = idx * ticks_per_frame
+            op_f = (idx + 1) * ticks_per_frame
 
             layers.append({
                 "ddd": 0, "ind": idx + 1, "parent": 9999, "ty": 4,
@@ -858,7 +861,7 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
             })
 
         lottie = {
-            "tgs": 1, "v": "5.7.4", "fr": 60, "ip": 0, "op": total_frames,
+            "tgs": 1, "v": "5.7.4", "fr": 60, "ip": 0, "op": aligned_total,
             "w": 512, "h": 512, "nm": "sticker", "ddd": 0, "assets": [],
             "layers": layers
         }
