@@ -364,7 +364,6 @@ def vectorize_pil_image(
     g_scale = min(grid_size / orig_w, grid_size / orig_h)
     gw, gh = max(24, int(round(orig_w * g_scale))), max(24, int(round(orig_h * g_scale)))
 
-    # Используем BILINEAR вместо BICUBIC, чтобы избежать звона/ореола (ringing) на границах цветов
     small = im.resize((gw, gh), Image.Resampling.BILINEAR)
     _, _, _, sa = small.split()
     rgb_img = small.convert("RGB")
@@ -407,7 +406,6 @@ def vectorize_pil_image(
         pal_cache[key] = best_i
         return best_i
 
-    # Высокий порог альфы (215) отрезает размытую тёмную кайму антиалиасинга вокруг цветных областей
     grid = [[None] * gw for _ in range(gh)]
     for y in range(gh):
         row_off = y * gw
@@ -445,9 +443,6 @@ def vectorize_pil_image(
     dark_lum = _rgb_lum(palette[darkest_idx])
     has_dark_outline = dark_lum < 95
 
-    # Если есть тёмный контур, кладём его вниз как сплошную подложку,
-    # а внутренние цветные слои слегка перекрываем (dilate на 1px только там, где есть цвет, не заходя на контур),
-    # чтобы между соседними цветами (жёлтый/оранжевый/белый) НЕ просвечивала чёрная щель!
     scale_x = final_w / gw
     scale_y = final_h / gh
     shapes_items = []
@@ -457,14 +452,11 @@ def vectorize_pil_image(
         all_foreground_mask = [[1 if c is not None else 0 for c in row] for row in grid]
         layers_to_build = [(base_idx, all_foreground_mask)]
 
-        # Остальные цвета сортируем от самых крупных к мелким, чтобы блики/глаза/щёки лежали поверх основного цвета
         non_dark = [(c, cnt) for c, cnt in sorted_colors if c != base_idx]
         non_dark.sort(key=lambda item: item[1], reverse=True)
 
         for idx_nd, (c_idx, _) in enumerate(non_dark):
             raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
-            # Для крупных заливок (тело, голова, сердечки) делаем микро-нахлёст в 1 пиксель в сторону НЕ-тёмных соседей,
-            # чтобы на стыках цветов (жёлтый/оранжевый, синий/белый) не было чёрных зазоров от сглаживания контуров!
             if idx_nd < len(non_dark) - 1:
                 dil = dilate_mask_8(raw_mask, gw, gh)
                 merged_mask = [
@@ -715,12 +707,15 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
     shared_pal_14 = build_shared_palette(frames, max_colors=14, dist_sq_thresh=850)
     shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1150)
 
+    # Пошаговое сжатие гарантирует попадание в лимит Telegram 64 КБ (<= 62 КБ с запасом)
     presets = [
         (len(frames), 256, shared_pal_18, 0.28, 1),
         (min(len(frames), 14), 215, shared_pal_18, 0.32, 1),
-        (min(len(frames), 12), 185, shared_pal_14, 0.38, 1),
+        (min(len(frames), 12), 185, shared_pal_14, 0.38, 0),
         (min(len(frames), 10), 155, shared_pal_14, 0.44, 0),
         (min(len(frames), 8), 125, shared_pal_10, 0.50, 0),
+        (min(len(frames), 7), 110, shared_pal_10, 0.56, 0),
+        (min(len(frames), 6), 96, shared_pal_10, 0.62, 0),
     ]
 
     best_tgs = None
