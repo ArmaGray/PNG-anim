@@ -180,9 +180,6 @@ def dilate_mask_4(mask, w, h):
 
 
 def thicken_dark_lines_in_grid(grid, gw, gh, dark_indices, base_dark_idx):
-    """Аккуратно расширяет внутренние чёрные линии контура на 1px по 4-связности
-    внутрь прилегающих цветных областей (не выходя за внешний край силуэта),
-    чтобы чёрные линии плотно перекрывали нахлёст цветных заливок."""
     if not dark_indices:
         return grid
     out = [row[:] for row in grid]
@@ -531,9 +528,6 @@ def vectorize_pil_image(
         non_dark = [(c, cnt) for c, cnt in sorted_colors if c != base_idx]
         non_dark.sort(key=lambda item: item[1], reverse=True)
 
-        # БЕЛЫЕ УЧАСТКИ (блик на лбу и белые уголки снизу) теперь тоже слегка подкладываются (dilate_mask_4)
-        # под соседние цветные заливки (голубой и жёлтый), чтобы между белым и голубым/жёлтым
-        # больше не просвечивала нижняя чёрная подложка!
         for idx_nd, (c_idx, _) in enumerate(non_dark):
             raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
             if (idx_nd < 2 or c_idx in white_pal_indices) and len(non_dark) > 1:
@@ -626,8 +620,10 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
         if iio is None:
             raise RuntimeError("imageio не установлен для чтения MP4/WebM анимаций")
         meta = iio.immeta(raw_bytes, plugin="pyav")
-        fps = float(meta.get("fps") or 24.0)
-        step_ms = 1000.0 / max(1.0, fps)
+        fps = float(meta.get("fps") or 30.0)
+        # Telegram часто отдаёт MP4-гифки со служебным fps=15..25 при дублированных/удвоенных интервалах.
+        # Ускоряем расчётный шаг в 2 раза, чтобы цикл воспроизводился в живом оригинальном темпе.
+        step_ms = (1000.0 / max(1.0, fps)) * 0.5
         for idx, arr in enumerate(iio.imiter(raw_bytes, plugin="pyav")):
             if idx >= 90:
                 break
@@ -639,20 +635,19 @@ def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
         for idx in range(n_frames):
             im.seek(idx)
             frames.append(im.convert("RGBA").copy())
-            # В GIF/WebP задержка 0 или 10 мс в браузерах/Telegram приводится к стандартному темпу (~40-50 мс),
-            # а искусственное растягивание замедляет анимацию вдвое. Берём реальную длительность без лишнего торможения.
-            raw_dur = float(im.info.get("duration", 40) or 40)
-            if raw_dur < 20:
-                raw_dur = 40.0
+            raw_dur = float(im.info.get("duration", 30) or 30)
+            if raw_dur < 15:
+                raw_dur = 25.0
+            else:
+                raw_dur *= 0.5
             durations_ms.append(raw_dur)
 
     if not frames:
-        return [], 60
+        return [], 36
 
     total_ms = sum(durations_ms)
-    # Сохраняем точную оригинальную скорость (без принудительного замедления коротких циклов)
-    total_ms = max(250.0, min(3000.0, total_ms))
-    total_lottie_frames = max(16, min(180, int(round((total_ms / 1000.0) * 60.0))))
+    total_ms = max(180.0, min(2500.0, total_ms))
+    total_lottie_frames = max(12, min(150, int(round((total_ms / 1000.0) * 60.0))))
 
     if len(frames) > max_frames:
         step = len(frames) / float(max_frames)
