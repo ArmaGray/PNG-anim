@@ -27,7 +27,6 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
     if not color_counts:
         return [(28, 28, 32)]
 
-    # Объединяем пиксели контура (lum < 105) в единый тёмный угольный цвет
     dark_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) < 105]
     if dark_pixels:
         tot_d = sum(cnt for _, cnt in dark_pixels)
@@ -37,7 +36,6 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
     else:
         unified_dark = None
 
-    # Выделяем чистый белый цвет
     white_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) > 232 and _rgb_sat(rgb) < 0.22]
     unified_white = (255, 255, 255) if white_pixels else None
 
@@ -721,7 +719,6 @@ def _get_transform_matrices(ks):
         cos_r = math.cos(rad)
         sin_r = math.sin(rad)
 
-        # M = T(p) * R(r) * S(s) * T(-a)
         m_a = cos_r * sx
         m_b = sin_r * sx
         m_c = -sin_r * sy
@@ -929,12 +926,15 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
 
     shared_pal_11 = build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400)
     shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1750)
+    shared_pal_8 = build_shared_palette(frames, max_colors=8, dist_sq_thresh=2000)
 
     presets = [
         (min(len(frames), 14), 225, shared_pal_11, 0.30, 1),
         (min(len(frames), 12), 210, shared_pal_11, 0.33, 0),
         (min(len(frames), 10), 195, shared_pal_11, 0.36, 0),
         (min(len(frames), 9), 180, shared_pal_9, 0.40, 0),
+        (min(len(frames), 8), 165, shared_pal_8, 0.46, 0),
+        (min(len(frames), 7), 150, shared_pal_8, 0.54, 0),
     ]
 
     best_tgs = None
