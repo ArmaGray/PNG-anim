@@ -23,20 +23,23 @@ def _rgb_lum(rgb):
     return rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114
 
 
-def extract_clean_palette(color_counts, dist_sq_thresh=1500, max_colors=10):
+def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
     if not color_counts:
-        return [(26, 26, 30)]
+        return [(28, 28, 32)]
 
-    # Объединяем все тёмные и тёмно-коричневые/серые пиксели контура (lum < 105)
-    # в один нейтральный угольно-чёрный цвет без коричневого оттенка
+    # Объединяем пиксели контура (lum < 105) в единый тёмный угольный цвет
     dark_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) < 105]
     if dark_pixels:
         tot_d = sum(cnt for _, cnt in dark_pixels)
         avg_lum = sum(_rgb_lum(rgb) * cnt for rgb, cnt in dark_pixels) / float(tot_d)
-        c_val = max(22, min(42, int(round(avg_lum * 0.55))))
+        c_val = max(24, min(42, int(round(avg_lum * 0.58))))
         unified_dark = (c_val, c_val, c_val + 2)
     else:
         unified_dark = None
+
+    # Выделяем чистый белый цвет
+    white_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) > 232 and _rgb_sat(rgb) < 0.22]
+    unified_white = (255, 255, 255) if white_pixels else None
 
     accent_candidates = []
     for rgb, cnt in color_counts.items():
@@ -44,13 +47,17 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1500, max_colors=10):
         if lum < 105:
             continue
         sat = _rgb_sat(rgb)
-        if (sat > 0.45 and cnt >= 2) or (lum > 235 and sat < 0.20 and cnt >= 2):
+        if lum > 232 and sat < 0.22:
+            continue
+        if sat > 0.45 and cnt >= 2:
             accent_candidates.append((rgb, cnt * (1.0 + sat * 4.0)))
 
     accent_candidates.sort(key=lambda x: x[1], reverse=True)
     accents = []
     if unified_dark is not None:
         accents.append(unified_dark)
+    if unified_white is not None:
+        accents.append(unified_white)
 
     for rgb, _ in accent_candidates:
         if all((rgb[0] - ar) ** 2 + (rgb[1] - ag) ** 2 + (rgb[2] - ab) ** 2 > 1800 for ar, ag, ab in accents):
@@ -61,7 +68,8 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1500, max_colors=10):
     clusters = [{"rgb": rgb, "count": 999999, "locked": True} for rgb in accents]
 
     for rgb, cnt in sorted(color_counts.items(), key=lambda x: x[1], reverse=True):
-        if _rgb_lum(rgb) < 105:
+        lum = _rgb_lum(rgb)
+        if lum < 105 or (lum > 232 and _rgb_sat(rgb) < 0.22):
             continue
         placed = False
         for cl in clusters:
@@ -82,10 +90,10 @@ def extract_clean_palette(color_counts, dist_sq_thresh=1500, max_colors=10):
 
     sorted_cl = sorted(clusters, key=lambda x: x["count"], reverse=True)
     res = [cl["rgb"] for cl in sorted_cl[:max_colors]]
-    return res if res else [(28, 28, 30)]
+    return res if res else [(28, 28, 32)]
 
 
-def build_shared_palette(frames, max_colors=10, dist_sq_thresh=1500):
+def build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400):
     all_counts = {}
     sample_step = max(1, len(frames) // 6)
     for frm in frames[::sample_step]:
@@ -109,7 +117,7 @@ def build_shared_palette(frames, max_colors=10, dist_sq_thresh=1500):
             rgb = (pal_raw[c_idx * 3], pal_raw[c_idx * 3 + 1], pal_raw[c_idx * 3 + 2])
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
     if not all_counts:
-        return [(28, 28, 30)]
+        return [(28, 28, 32)]
     return extract_clean_palette(all_counts, dist_sq_thresh=dist_sq_thresh, max_colors=max_colors)
 
 
@@ -168,6 +176,41 @@ def dilate_mask_4(mask, w, h):
                     out[y][x - 1] = 1
                 if x + 1 < w:
                     out[y][x + 1] = 1
+    return out
+
+
+def thicken_dark_lines_in_grid(grid, gw, gh, dark_indices, base_dark_idx):
+    """Аккуратно расширяет внутренние чёрные линии контура на 1px по 4-связности
+    внутрь прилегающих цветных областей (не выходя за внешний край силуэта),
+    чтобы чёрные линии плотно перекрывали нахлёст цветных заливок."""
+    if not dark_indices:
+        return grid
+    out = [row[:] for row in grid]
+    for y in range(1, gh - 1):
+        r_prev = grid[y - 1]
+        r_curr = grid[y]
+        r_next = grid[y + 1]
+        out_row = out[y]
+        for x in range(1, gw - 1):
+            c = r_curr[x]
+            if c is None or c in dark_indices:
+                continue
+            # Расширяем контур только если соседний тёмный пиксель сам имеет хотя бы 2 тёмных соседа
+            # (защита от раздувания случайных одиночных точек)
+            has_solid_dark_neighbor = False
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if grid[ny][nx] in dark_indices:
+                    d_cnt = (
+                        (grid[ny - 1][nx] in dark_indices if ny > 0 else False) +
+                        (grid[ny + 1][nx] in dark_indices if ny + 1 < gh else False) +
+                        (grid[ny][nx - 1] in dark_indices if nx > 0 else False) +
+                        (grid[ny][nx + 1] in dark_indices if nx + 1 < gw else False)
+                    )
+                    if d_cnt >= 1:
+                        has_solid_dark_neighbor = True
+                        break
+            if has_solid_dark_neighbor:
+                out_row[x] = base_dark_idx
     return out
 
 
@@ -236,7 +279,7 @@ def simplify_closed_polygon(poly, epsilon):
     return res if len(res) >= 3 else poly
 
 
-def smooth_diagonal_stairs(pts, iterations=10, alpha=0.48):
+def smooth_diagonal_stairs(pts, iterations=12, alpha=0.48):
     res = list(pts)
     one_minus = 1.0 - alpha
     half_alpha = 0.5 * alpha
@@ -256,7 +299,7 @@ def smooth_diagonal_stairs(pts, iterations=10, alpha=0.48):
             v2y = p_next[1] - p0[1]
             l1 = hypot(v1x, v1y)
             l2 = hypot(v2x, v2y)
-            if l1 > 0.0 and l2 > 0.0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.74:
+            if l1 > 0.0 and l2 > 0.0 and ((v1x * v2x + v1y * v2y) / (l1 * l2)) < -0.78:
                 nxt[i] = p0
             else:
                 nxt[i] = (
@@ -267,7 +310,7 @@ def smooth_diagonal_stairs(pts, iterations=10, alpha=0.48):
     return res
 
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.30, smooth_iters=10, round_digits=1):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.30, smooth_iters=12, round_digits=1):
     segments = {}
 
     for y in range(h + 1):
@@ -353,11 +396,11 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.30, s
 def vectorize_pil_image(
     im,
     grid_size=380,
-    max_colors=10,
+    max_colors=11,
     epsilon=0.30,
     target_max=488.0,
     fixed_box=None,
-    smooth_iters=10,
+    smooth_iters=12,
     passes=2,
     round_digits=1,
     fixed_palette=None,
@@ -416,10 +459,11 @@ def vectorize_pil_image(
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
         if not all_counts:
             return []
-        palette = extract_clean_palette(all_counts, dist_sq_thresh=1500, max_colors=max_colors)
+        palette = extract_clean_palette(all_counts, dist_sq_thresh=1400, max_colors=max_colors)
 
     pal_cache = {}
     dark_pal_indices = {i for i, rgb in enumerate(palette) if _rgb_lum(rgb) < 105}
+    white_pal_indices = {i for i, rgb in enumerate(palette) if _rgb_lum(rgb) > 235 and _rgb_sat(rgb) < 0.22}
 
     def nearest_pal_idx(r, g, b):
         key = (r >> 2, g >> 2, b >> 2)
@@ -440,12 +484,21 @@ def vectorize_pil_image(
         row_g = grid[y]
         for x in range(gw):
             idx_p = row_off + x
-            if a_pixels[idx_p] >= 215:
+            a_val = a_pixels[idx_p]
+            if a_val >= 175:
                 r, g, b = rgb_pixels[idx_p]
+                lum = r * 0.299 + g * 0.587 + b * 0.114
+                if a_val < 210 and lum > 220:
+                    continue
                 row_g[x] = nearest_pal_idx(r, g, b)
 
     if passes > 0:
-        grid = clean_grid_majority(grid, gw, gh, protected_indices=dark_pal_indices, passes=passes)
+        grid = clean_grid_majority(grid, gw, gh, protected_indices=(dark_pal_indices | white_pal_indices), passes=passes)
+
+    # Утолщаем внутренние чёрные линии на 1px, чтобы они уверенно перекрывали стыки и нахлёст цветных слоёв
+    if dark_pal_indices:
+        main_dark_idx = min(dark_pal_indices, key=lambda c: _rgb_lum(palette[c]))
+        grid = thicken_dark_lines_in_grid(grid, gw, gh, dark_pal_indices, main_dark_idx)
 
     used_indices = {}
     for y in range(gh):
@@ -455,9 +508,9 @@ def vectorize_pil_image(
     if not used_indices:
         return []
 
-    min_area = max(4, int(gw * gh * 0.0005))
+    min_area = max(3, int(gw * gh * 0.0004))
     sorted_colors = sorted(
-        [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area or c in dark_pal_indices],
+        [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area or c in dark_pal_indices or c in white_pal_indices],
         key=lambda item: item[1],
         reverse=True
     )
@@ -483,12 +536,9 @@ def vectorize_pil_image(
         non_dark = [(c, cnt) for c, cnt in sorted_colors if c != base_idx]
         non_dark.sort(key=lambda item: item[1], reverse=True)
 
-        # Строим цветные слои строго по их точным контурам без искусственного раздувания (dilate),
-        # а для самых крупных заливок закрываем только внутренние стыки с соседними не-чёрными цветами,
-        # чтобы не было ни вылезающих ступенек наслоения, ни щелей на границах.
         for idx_nd, (c_idx, _) in enumerate(non_dark):
             raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
-            if idx_nd < 2 and len(non_dark) > 1:
+            if idx_nd < 2 and len(non_dark) > 1 and c_idx not in white_pal_indices:
                 dil = dilate_mask_4(raw_mask, gw, gh)
                 merged_mask = [
                     [
@@ -531,7 +581,7 @@ def vectorize_pil_image(
 
 def vectorize_high_quality(img_bytes, grid_size=420, max_colors=12, epsilon=0.30, target_max=488.0, round_digits=1):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=10, passes=2, round_digits=round_digits, median_clean=False)
+    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=12, passes=2, round_digits=round_digits, median_clean=False)
 
 
 def remove_solid_bg_if_opaque(frames):
@@ -734,17 +784,14 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 union_box[3] = max(union_box[3], b[3])
     fixed_box = tuple(union_box) if union_box else None
 
-    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1500)
-    shared_pal_8 = build_shared_palette(frames, max_colors=8, dist_sq_thresh=1850)
+    shared_pal_11 = build_shared_palette(frames, max_colors=11, dist_sq_thresh=1400)
+    shared_pal_9 = build_shared_palette(frames, max_colors=9, dist_sq_thresh=1750)
 
-    # Начинаем сразу с оптимального баланса (11 кадров, сетка 225 px, epsilon 0.32),
-    # чтобы бот не тратил время на тяжёлые пресеты, которые всё равно превысят 62 КБ,
-    # а выдавал плавный результат с первой или второй попытки.
     presets = [
-        (min(len(frames), 11), 225, shared_pal_10, 0.32, 1),
-        (min(len(frames), 10), 205, shared_pal_10, 0.35, 0),
-        (min(len(frames), 9), 185, shared_pal_8, 0.38, 0),
-        (min(len(frames), 8), 165, shared_pal_8, 0.42, 0),
+        (min(len(frames), 11), 230, shared_pal_11, 0.30, 1),
+        (min(len(frames), 10), 210, shared_pal_11, 0.34, 0),
+        (min(len(frames), 9), 190, shared_pal_9, 0.38, 0),
+        (min(len(frames), 8), 170, shared_pal_9, 0.42, 0),
     ]
 
     best_tgs = None
@@ -777,7 +824,7 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 epsilon=eps,
                 target_max=target_max,
                 fixed_box=fixed_box,
-                smooth_iters=10,
+                smooth_iters=12,
                 passes=2,
                 round_digits=r_digits,
                 fixed_palette=pal_use,
