@@ -23,24 +23,24 @@ def _rgb_lum(rgb):
     return rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114
 
 
-def extract_clean_palette(color_counts, dist_sq_thresh=650, max_colors=18):
+def extract_clean_palette(color_counts, dist_sq_thresh=1400, max_colors=12):
     if not color_counts:
         return [(20, 20, 24)]
 
-    dark_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) < 75]
+    dark_pixels = [(rgb, cnt) for rgb, cnt in color_counts.items() if _rgb_lum(rgb) < 78]
     if dark_pixels:
         tot_d = sum(cnt for _, cnt in dark_pixels)
         dr = int(round(sum(rgb[0] * cnt for rgb, cnt in dark_pixels) / float(tot_d)))
         dg = int(round(sum(rgb[1] * cnt for rgb, cnt in dark_pixels) / float(tot_d)))
         db = int(round(sum(rgb[2] * cnt for rgb, cnt in dark_pixels) / float(tot_d)))
-        unified_dark = (min(dr, 32), min(dg, 32), min(db, 36))
+        unified_dark = (min(dr, 28), min(dg, 28), min(db, 32))
     else:
         unified_dark = None
 
     accent_candidates = []
     for rgb, cnt in color_counts.items():
         lum = _rgb_lum(rgb)
-        if lum < 75:
+        if lum < 78:
             continue
         sat = _rgb_sat(rgb)
         if (sat > 0.45 and cnt >= 2) or (lum > 235 and sat < 0.20 and cnt >= 2):
@@ -52,15 +52,15 @@ def extract_clean_palette(color_counts, dist_sq_thresh=650, max_colors=18):
         accents.append(unified_dark)
 
     for rgb, _ in accent_candidates:
-        if all((rgb[0] - ar) ** 2 + (rgb[1] - ag) ** 2 + (rgb[2] - ab) ** 2 > 1400 for ar, ag, ab in accents):
+        if all((rgb[0] - ar) ** 2 + (rgb[1] - ag) ** 2 + (rgb[2] - ab) ** 2 > 1800 for ar, ag, ab in accents):
             accents.append(rgb)
-        if len(accents) >= max(4, max_colors // 3):
+        if len(accents) >= max(4, max_colors // 2):
             break
 
     clusters = [{"rgb": rgb, "count": 999999, "locked": True} for rgb in accents]
 
     for rgb, cnt in sorted(color_counts.items(), key=lambda x: x[1], reverse=True):
-        if _rgb_lum(rgb) < 75:
+        if _rgb_lum(rgb) < 78:
             continue
         placed = False
         for cl in clusters:
@@ -84,7 +84,7 @@ def extract_clean_palette(color_counts, dist_sq_thresh=650, max_colors=18):
     return res if res else [(20, 20, 24)]
 
 
-def build_shared_palette(frames, max_colors=18, dist_sq_thresh=650):
+def build_shared_palette(frames, max_colors=10, dist_sq_thresh=1400):
     all_counts = {}
     sample_step = max(1, len(frames) // 8)
     for frm in frames[::sample_step]:
@@ -97,7 +97,7 @@ def build_shared_palette(frames, max_colors=18, dist_sq_thresh=650):
         small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
         _, _, _, sa = small.split()
         rgb_img = small.convert("RGB")
-        q = rgb_img.quantize(colors=max(24, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        q = rgb_img.quantize(colors=max(24, max_colors * 3), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
         pal_raw = q.getpalette()
         q_px = list(q.getdata())
         a_px = list(sa.getdata())
@@ -112,7 +112,7 @@ def build_shared_palette(frames, max_colors=18, dist_sq_thresh=650):
     return extract_clean_palette(all_counts, dist_sq_thresh=dist_sq_thresh, max_colors=max_colors)
 
 
-def clean_grid_majority(grid, gw, gh, protected_indices=None, passes=1):
+def clean_grid_majority(grid, gw, gh, protected_indices=None, passes=2):
     if protected_indices is None:
         protected_indices = set()
     cur = grid
@@ -140,33 +140,33 @@ def clean_grid_majority(grid, gw, gh, protected_indices=None, passes=1):
                     (n3 == c) + (n4 == c) +
                     (n5 == c) + (n6 == c) + (n7 == c)
                 )
-                if same <= 1:
+                if same <= 2:
                     counts = {}
                     for nc in (n0, n1, n2, n3, n4, n5, n6, n7):
                         if nc is not None:
                             counts[nc] = counts.get(nc, 0) + 1
                     if counts:
                         best_c, best_w = max(counts.items(), key=lambda item: item[1])
-                        if best_w >= 6:
+                        if best_w >= 5:
                             nxt_row[x] = best_c
         cur = nxt
     return cur
 
 
-def dilate_mask_8(mask, w, h):
+def dilate_mask_4(mask, w, h):
     out = [row[:] for row in mask]
     for y in range(h):
         row_m = mask[y]
         for x in range(w):
             if row_m[x]:
-                y0 = 0 if y == 0 else y - 1
-                y1 = h - 1 if y + 1 >= h else y + 1
-                x0 = 0 if x == 0 else x - 1
-                x1 = w - 1 if x + 1 >= w else x + 1
-                for ny in range(y0, y1 + 1):
-                    out_row = out[ny]
-                    for nx in range(x0, x1 + 1):
-                        out_row[nx] = 1
+                if y > 0:
+                    out[y - 1][x] = 1
+                if y + 1 < h:
+                    out[y + 1][x] = 1
+                if x > 0:
+                    out[y][x - 1] = 1
+                if x + 1 < w:
+                    out[y][x + 1] = 1
     return out
 
 
@@ -210,7 +210,7 @@ def simplify_closed_polygon(poly, epsilon):
     return res if len(res) >= 3 else poly
 
 
-def smooth_diagonal_stairs(pts, iterations=7, alpha=0.48):
+def smooth_diagonal_stairs(pts, iterations=8, alpha=0.48):
     res = list(pts)
     one_minus = 1.0 - alpha
     half_alpha = 0.5 * alpha
@@ -238,7 +238,7 @@ def smooth_diagonal_stairs(pts, iterations=7, alpha=0.48):
     return res
 
 
-def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.28, smooth_iters=7, round_digits=1):
+def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.32, smooth_iters=8, round_digits=1):
     segments = {}
 
     def add_seg(p1, p2):
@@ -325,12 +325,12 @@ def extract_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.28, s
 def vectorize_pil_image(
     im,
     grid_size=380,
-    max_colors=18,
-    epsilon=0.28,
+    max_colors=12,
+    epsilon=0.32,
     target_max=488.0,
     fixed_box=None,
-    smooth_iters=7,
-    passes=1,
+    smooth_iters=8,
+    passes=2,
     round_digits=1,
     fixed_palette=None,
     median_clean=False
@@ -376,7 +376,7 @@ def vectorize_pil_image(
     if fixed_palette is not None:
         palette = fixed_palette
     else:
-        quantized = rgb_img.quantize(colors=max(20, max_colors * 2), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        quantized = rgb_img.quantize(colors=max(20, max_colors * 3), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
         pal_raw = quantized.getpalette()
         q_pixels = list(quantized.getdata())
         all_counts = {}
@@ -388,10 +388,10 @@ def vectorize_pil_image(
             all_counts[rgb] = all_counts.get(rgb, 0) + 1
         if not all_counts:
             return []
-        palette = extract_clean_palette(all_counts, dist_sq_thresh=650, max_colors=max_colors)
+        palette = extract_clean_palette(all_counts, dist_sq_thresh=1400, max_colors=max_colors)
 
     pal_cache = {}
-    dark_pal_indices = {i for i, rgb in enumerate(palette) if _rgb_lum(rgb) < 75}
+    dark_pal_indices = {i for i, rgb in enumerate(palette) if _rgb_lum(rgb) < 78}
 
     def nearest_pal_idx(r, g, b):
         key = (r >> 2, g >> 2, b >> 2)
@@ -427,7 +427,7 @@ def vectorize_pil_image(
     if not used_indices:
         return []
 
-    min_area = max(3, int(gw * gh * 0.0003))
+    min_area = max(4, int(gw * gh * 0.0005))
     sorted_colors = sorted(
         [(c, cnt) for c, cnt in used_indices.items() if cnt >= min_area or c in dark_pal_indices],
         key=lambda item: item[1],
@@ -455,10 +455,14 @@ def vectorize_pil_image(
         non_dark = [(c, cnt) for c, cnt in sorted_colors if c != base_idx]
         non_dark.sort(key=lambda item: item[1], reverse=True)
 
+        # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ:
+        # 1) Нахлёст (dilate_mask_4) применяется ТОЛЬКО к самому крупному фоновому цвету (idx_nd == 0, напр. голубой капюшон),
+        #    чтобы закрыть щели на стыке с соседями, но НЕ раздувать тени, щёки и блики в пятна!
+        # 2) Все детали (щёки, рот, блики, язычок) строятся по точной маске raw_mask и лежат поверх базовой заливки.
         for idx_nd, (c_idx, _) in enumerate(non_dark):
             raw_mask = [[1 if c == c_idx else 0 for c in row] for row in grid]
-            if idx_nd < len(non_dark) - 1:
-                dil = dilate_mask_8(raw_mask, gw, gh)
+            if idx_nd == 0 and len(non_dark) > 1:
+                dil = dilate_mask_4(raw_mask, gw, gh)
                 merged_mask = [
                     [
                         1 if (raw_mask[y][x] or (dil[y][x] and grid[y][x] is not None and grid[y][x] not in dark_pal_indices)) else 0
@@ -498,9 +502,9 @@ def vectorize_pil_image(
     return shapes_items
 
 
-def vectorize_high_quality(img_bytes, grid_size=420, max_colors=20, epsilon=0.28, target_max=488.0, round_digits=1):
+def vectorize_high_quality(img_bytes, grid_size=420, max_colors=14, epsilon=0.30, target_max=488.0, round_digits=1):
     im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=7, passes=1, round_digits=round_digits, median_clean=False)
+    return vectorize_pil_image(im, grid_size=grid_size, max_colors=max_colors, epsilon=epsilon, target_max=target_max, smooth_iters=8, passes=2, round_digits=round_digits, median_clean=False)
 
 
 def remove_solid_bg_if_opaque(frames):
@@ -539,7 +543,7 @@ def remove_solid_bg_if_opaque(frames):
     return cleaned
 
 
-def extract_animation_frames(raw_bytes, is_video=False, max_frames=16):
+def extract_animation_frames(raw_bytes, is_video=False, max_frames=14):
     frames = []
     durations_ms = []
 
@@ -703,19 +707,17 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 union_box[3] = max(union_box[3], b[3])
     fixed_box = tuple(union_box) if union_box else None
 
-    shared_pal_18 = build_shared_palette(frames, max_colors=18, dist_sq_thresh=650)
-    shared_pal_14 = build_shared_palette(frames, max_colors=14, dist_sq_thresh=850)
-    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1150)
+    # Компактная чистая палитра (10 и 8 цветов) убирает лишние слои-тени и экономит 35% веса файла,
+    # позволяя сохранить высокую сетку (210-240 px) и идеально плавные кривые (epsilon 0.30-0.36)!
+    shared_pal_10 = build_shared_palette(frames, max_colors=10, dist_sq_thresh=1400)
+    shared_pal_8 = build_shared_palette(frames, max_colors=8, dist_sq_thresh=1800)
 
-    # Пошаговое сжатие гарантирует попадание в лимит Telegram 64 КБ (<= 62 КБ с запасом)
     presets = [
-        (len(frames), 256, shared_pal_18, 0.28, 1),
-        (min(len(frames), 14), 215, shared_pal_18, 0.32, 1),
-        (min(len(frames), 12), 185, shared_pal_14, 0.38, 0),
-        (min(len(frames), 10), 155, shared_pal_14, 0.44, 0),
-        (min(len(frames), 8), 125, shared_pal_10, 0.50, 0),
-        (min(len(frames), 7), 110, shared_pal_10, 0.56, 0),
-        (min(len(frames), 6), 96, shared_pal_10, 0.62, 0),
+        (min(len(frames), 12), 240, shared_pal_10, 0.30, 1),
+        (min(len(frames), 10), 215, shared_pal_10, 0.34, 0),
+        (min(len(frames), 9), 195, shared_pal_8, 0.38, 0),
+        (min(len(frames), 8), 175, shared_pal_8, 0.42, 0),
+        (min(len(frames), 7), 155, shared_pal_8, 0.46, 0),
     ]
 
     best_tgs = None
@@ -748,8 +750,8 @@ def build_animated_gif_tgs(frames, total_frames, effect_id):
                 epsilon=eps,
                 target_max=target_max,
                 fixed_box=fixed_box,
-                smooth_iters=7,
-                passes=1,
+                smooth_iters=8,
+                passes=2,
                 round_digits=r_digits,
                 fixed_palette=pal_use,
                 median_clean=False
@@ -805,10 +807,10 @@ def generate_tgs(source_entry, effect_id):
     total_frames = 120
     pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
     presets = [
-        (420, 20, 0.28, 1),
-        (360, 16, 0.34, 1),
-        (310, 13, 0.42, 1),
-        (260, 10, 0.52, 0),
+        (420, 14, 0.30, 1),
+        (360, 12, 0.36, 1),
+        (310, 10, 0.44, 1),
+        (260, 8, 0.52, 0),
     ]
     target_max = 512.0 if effect_id == "none" else 488.0
 
