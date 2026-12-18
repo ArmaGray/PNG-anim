@@ -250,7 +250,7 @@ def extract_clean_palette(images, max_colors=10):
         if _rgb_lum(c[1], c[2], c[3]) >= 110
     ]
 
-    for pool, thresh in ((accents, 700), (others, 650)):
+    for pool, thresh in ((accents, 750), (others, 700)):
         for cnt, r, g, b in pool:
             if len(palette) >= max_colors:
                 break
@@ -326,26 +326,23 @@ def clean_grid_majority(grid, dark_indices, passes=1):
     return grid
 
 
-def bridge_thin_dark_lines(grid, dark_indices):
+def _bridge_straight_dark_gaps(grid, dark_indices):
     if not dark_indices:
         return grid
+    main_dark = next(iter(dark_indices))
     h = len(grid)
     w = len(grid[0])
-    main_dark = min(dark_indices)
-    out = [row[:] for row in grid]
+    nxt = [row[:] for row in grid]
     for y in range(1, h - 1):
         for x in range(1, w - 1):
-            c = grid[y][x]
-            if c < 0 or c in dark_indices:
+            if grid[y][x] in dark_indices:
                 continue
-            # Only bridge 1px gap inside an existing line, never fill open areas
-            if (grid[y][x - 1] in dark_indices and grid[y][x + 1] in dark_indices and
-                    grid[y - 1][x] not in dark_indices and grid[y + 1][x] not in dark_indices):
-                out[y][x] = main_dark
-            elif (grid[y - 1][x] in dark_indices and grid[y + 1][x] in dark_indices and
-                  grid[y][x - 1] not in dark_indices and grid[y][x + 1] not in dark_indices):
-                out[y][x] = main_dark
-    return out
+            # Только строгое заполнение 1-пиксельного разрыва по прямой линии (горизонталь или вертикаль)
+            horiz_bridge = (grid[y][x - 1] in dark_indices) and (grid[y][x + 1] in dark_indices) and (grid[y - 1][x] not in dark_indices) and (grid[y + 1][x] not in dark_indices)
+            vert_bridge = (grid[y - 1][x] in dark_indices) and (grid[y + 1][x] in dark_indices) and (grid[y][x - 1] not in dark_indices) and (grid[y][x + 1] not in dark_indices)
+            if horiz_bridge or vert_bridge:
+                nxt[y][x] = main_dark
+    return nxt
 
 
 def dilate_mask_4(mask, allowed_mask):
@@ -432,7 +429,7 @@ def trace_mask_contours(mask):
     return loops
 
 
-def smooth_diagonal_stairs(pts, iterations=5):
+def smooth_diagonal_stairs(pts, iterations=4):
     n = len(pts)
     if n < 5:
         return pts
@@ -529,26 +526,27 @@ def _fit_bezier_tangents(pts, round_digits=1):
         else:
             cos_a = -1.0
 
-        if cos_a < 0.05:
+        # Строгая защита углов (90° и острее остаются острыми, без выворачивания касательных)
+        if cos_a < 0.25 or n < 5:
             in_t.append([0, 0])
             out_t.append([0, 0])
         else:
             dx = p_next[0] - p_prev[0]
             dy = p_next[1] - p_prev[1]
             chord = math.hypot(dx, dy)
-            if chord > 1e-5:
-                ux, uy = dx / chord, dy / chord
-                in_len = min(l1 * 0.36, chord * 0.24)
-                out_len = min(l2 * 0.36, chord * 0.24)
-                ix = round(-ux * in_len, round_digits) if round_digits > 0 else int(round(-ux * in_len))
-                iy = round(-uy * in_len, round_digits) if round_digits > 0 else int(round(-uy * in_len))
-                ox = round(ux * out_len, round_digits) if round_digits > 0 else int(round(ux * out_len))
-                oy = round(uy * out_len, round_digits) if round_digits > 0 else int(round(uy * out_len))
-                in_t.append([ix, iy])
-                out_t.append([ox, oy])
-            else:
+            if chord < 1e-4:
                 in_t.append([0, 0])
                 out_t.append([0, 0])
+                continue
+            ux, uy = dx / chord, dy / chord
+            len_in = min(l1 * 0.30, chord * 0.20)
+            len_out = min(l2 * 0.30, chord * 0.20)
+            ix = round(-ux * len_in, round_digits) if round_digits > 0 else int(round(-ux * len_in))
+            iy = round(-uy * len_in, round_digits) if round_digits > 0 else int(round(-uy * len_in))
+            ox = round(ux * len_out, round_digits) if round_digits > 0 else int(round(ux * len_out))
+            oy = round(uy * len_out, round_digits) if round_digits > 0 else int(round(uy * len_out))
+            in_t.append([ix, iy])
+            out_t.append([ox, oy])
 
     return {"c": True, "v": verts, "i": in_t, "o": out_t}
 
@@ -577,8 +575,8 @@ def _make_lottie_shape_group(loops_ks, rgb, name="g"):
 def vectorize_pil_image(
     im: Image.Image,
     palette=None,
-    grid_size=185,
-    epsilon=0.36,
+    grid_size=175,
+    epsilon=0.38,
     round_digits=1,
     target_box=492.0,
 ):
@@ -602,7 +600,7 @@ def vectorize_pil_image(
     }
     grid = build_color_grid(small, palette)
     grid = clean_grid_majority(grid, dark_indices, passes=1)
-    grid = bridge_thin_dark_lines(grid, dark_indices)
+    grid = _bridge_straight_dark_gaps(grid, dark_indices)
 
     fg_mask = [[grid[y][x] >= 0 for x in range(gw)] for y in range(gh)]
     non_dark_mask = [
@@ -633,7 +631,7 @@ def vectorize_pil_image(
                 area += p1[0] * p2[1] - p2[0] * p1[1]
             if abs(area) * 0.5 < min_loop_area:
                 continue
-            sm = smooth_diagonal_stairs(lp, iterations=5)
+            sm = smooth_diagonal_stairs(lp, iterations=4)
             simp = rdp_simplify(sm, epsilon)
             scaled = [(p[0] * scale_out + off_x, p[1] * scale_out + off_y) for p in simp]
             ks_list.append(_fit_bezier_tangents(scaled, round_digits=round_digits))
@@ -655,7 +653,7 @@ def vectorize_pil_image(
     for c_idx, cnt in sorted_colors:
         mask = [[grid[y][x] == c_idx for x in range(gw)] for y in range(gh)]
         if c_idx in dark_indices:
-            grp = build_layer_shapes(mask, palette[c_idx], f"dark_{c_idx}", min_loop_area=0.9)
+            grp = build_layer_shapes(mask, palette[c_idx], f"dark_{c_idx}", min_loop_area=1.35)
             if grp:
                 top_groups.append(grp)
         else:
@@ -674,48 +672,36 @@ def _pack_tgs(lottie_dict: dict) -> bytes:
     return gzip.compress(raw, compresslevel=9)
 
 
-def _kf_from_effect(effect_id: str, total_frames: int, scale_factor: float = 1.0):
-    s_base = round(scale_factor * 100.0, 2)
-    if not effect_id or effect_id == "none" or build_keyframes is None:
-        return {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 0, "k": 0},
-            "p": {"a": 0, "k": [256, 256, 0]},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 0, "k": [s_base, s_base, 100]},
-        }
-
-    res = build_keyframes(effect_id, total_frames)
-    if isinstance(res, dict):
-        return res
-    if isinstance(res, (tuple, list)) and len(res) >= 4:
-        pos_kf, scale_kf, rot_kf, op_kf = res[0], res[1], res[2], res[3]
-        if abs(scale_factor - 1.0) > 1e-4:
-            scaled_s = []
-            for item in scale_kf:
-                cp = dict(item)
-                if "s" in cp and isinstance(cp["s"], list):
-                    cp["s"] = [round(v * scale_factor, 2) for v in cp["s"]]
-                scaled_s.append(cp)
-            scale_kf = scaled_s
-        return {
-            "o": {"a": 1, "k": op_kf},
-            "r": {"a": 1, "k": rot_kf},
-            "p": {"a": 1, "k": pos_kf},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 1, "k": scale_kf},
-        }
-    return {
+def _apply_effect_wrapper(inner_layers: list, total_frames: int, effect_id: str, scale_factor: float = 1.0):
+    s_val = round(scale_factor * 100.0, 2)
+    ks = {
         "o": {"a": 0, "k": 100},
         "r": {"a": 0, "k": 0},
         "p": {"a": 0, "k": [256, 256, 0]},
         "a": {"a": 0, "k": [256, 256, 0]},
-        "s": {"a": 0, "k": [s_base, s_base, 100]},
+        "s": {"a": 0, "k": [s_val, s_val, 100]},
     }
+    if effect_id and effect_id != "none" and build_keyframes is not None:
+        res = build_keyframes(effect_id, total_frames)
+        if isinstance(res, tuple) and len(res) == 4:
+            pos_kf, scale_kf, rot_kf, op_kf = res
+            if scale_factor != 1.0:
+                for kf in scale_kf:
+                    if isinstance(kf.get("s"), list) and len(kf["s"]) >= 2:
+                        kf["s"] = [
+                            round(kf["s"][0] * scale_factor, 2),
+                            round(kf["s"][1] * scale_factor, 2),
+                        ]
+            ks = {
+                "o": {"a": 1, "k": op_kf},
+                "r": {"a": 1, "k": rot_kf},
+                "p": {"a": 1, "k": pos_kf},
+                "a": {"a": 0, "k": [256, 256, 0]},
+                "s": {"a": 1, "k": scale_kf},
+            }
+        elif isinstance(res, dict):
+            ks = res
 
-
-def _apply_effect_wrapper(inner_layers: list, total_frames: int, effect_id: str, scale_factor: float = 1.0):
-    ks = _kf_from_effect(effect_id, total_frames, scale_factor)
     ctrl_layer = {
         "ddd": 0,
         "ind": 999,
@@ -738,16 +724,16 @@ def build_static_image_tgs(im: Image.Image, effect_id: str = "none"):
     total_frames = 60 if (effect_id and effect_id != "none") else 12
     target_box = 476.0 if (effect_id and effect_id != "none") else 496.0
     presets = [
-        (225, 0.30, 1, 12),
-        (190, 0.36, 1, 10),
-        (160, 0.44, 0, 8),
-        (130, 0.54, 0, 7),
+        (220, 0.32, 1, 12),
+        (185, 0.38, 1, 10),
+        (155, 0.45, 0, 8),
+        (125, 0.55, 0, 7),
     ]
     best_tgs = None
-    best_info = ""
+    best_stat = ""
     for g_size, eps, r_dig, max_c in presets:
         pal = extract_clean_palette(
-            [im.resize((min(225, im.width), min(225, im.height)), Image.Resampling.BILINEAR)],
+            [im.resize((min(220, im.width), min(220, im.height)), Image.Resampling.BILINEAR)],
             max_colors=max_c,
         )
         shapes, _ = vectorize_pil_image(
@@ -794,10 +780,10 @@ def build_static_image_tgs(im: Image.Image, effect_id: str = "none"):
         }
         tgs_bytes = _pack_tgs(lottie)
         best_tgs = tgs_bytes
-        best_info = f"static grid={g_size} colors={len(pal)}"
+        best_stat = f"static grid={g_size} colors={len(pal)}"
         if len(tgs_bytes) <= 62 * 1024:
-            return tgs_bytes, best_info
-    return best_tgs, best_info
+            return tgs_bytes, best_stat
+    return best_tgs, best_stat
 
 
 def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "none"):
@@ -821,21 +807,23 @@ def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "non
 
     sample_step = max(1, len(cropped_src) // 6)
     sample_imgs = [
-        f.resize((min(165, f.width), min(165, f.height)), Image.Resampling.BILINEAR)
+        f.resize((min(160, f.width), min(160, f.height)), Image.Resampling.BILINEAR)
         for f in cropped_src[::sample_step]
     ]
     target_box = 476.0 if (effect_id and effect_id != "none") else 494.0
 
+    # Оптимальный баланс: больше кадров (до 18) с лёгкой сеткой (165 -> 150 -> 135 -> 118)
+    # для плавного движения без дёргания и быстрого рендера
     presets = [
-        (16, 175, 0.38, 1, 9),
-        (14, 155, 0.43, 0, 8),
-        (11, 138, 0.48, 0, 7),
-        (9, 120, 0.54, 0, 6),
-        (7, 102, 0.60, 0, 6),
+        (18, 165, 0.38, 1, 9),
+        (15, 150, 0.42, 0, 8),
+        (12, 135, 0.48, 0, 8),
+        (10, 118, 0.54, 0, 7),
+        (8, 102, 0.60, 0, 6),
     ]
 
     best_tgs = None
-    best_info = ""
+    best_stat = ""
     n_src = len(cropped_src)
 
     for max_f, g_size, eps, r_dig, max_c in presets:
@@ -898,79 +886,25 @@ def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "non
         }
         tgs_bytes = _pack_tgs(lottie)
         best_tgs = tgs_bytes
-        best_info = f"anim frames={n_f} grid={g_size} colors={len(pal)}"
+        best_stat = f"anim frames={n_f} grid={g_size} colors={len(pal)}"
         if len(tgs_bytes) <= 62 * 1024:
-            return tgs_bytes, best_info
+            return tgs_bytes, best_stat
 
-    return best_tgs, best_info
-
-
-def _collect_lottie_bounds(lottie: dict):
-    min_x, min_y = float("inf"), float("inf")
-    max_x, max_y = float("-inf"), float("-inf")
-
-    def scan_pts(pts):
-        nonlocal min_x, min_y, max_x, max_y
-        for p in pts:
-            if isinstance(p, (list, tuple)) and len(p) >= 2:
-                x, y = float(p[0]), float(p[1])
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-                if y < min_y:
-                    min_y = y
-                if y > max_y:
-                    max_y = y
-
-    def scan_ks(ks):
-        if not isinstance(ks, dict):
-            return
-        if ks.get("a") == 0 and isinstance(ks.get("k"), dict):
-            scan_pts(ks["k"].get("v", []))
-        elif isinstance(ks.get("k"), list):
-            for kf in ks["k"]:
-                if isinstance(kf, dict):
-                    for key in ("s", "e"):
-                        val = kf.get(key)
-                        if isinstance(val, dict):
-                            scan_pts(val.get("v", []))
-                        elif isinstance(val, list):
-                            for item in val:
-                                if isinstance(item, dict):
-                                    scan_pts(item.get("v", []))
-
-    def scan_items(items):
-        if not isinstance(items, list):
-            return
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            ty = it.get("ty")
-            if ty == "sh":
-                scan_ks(it.get("ks"))
-            elif ty == "gr":
-                scan_items(it.get("it"))
-
-    for lyr in lottie.get("layers", []):
-        if isinstance(lyr, dict):
-            scan_items(lyr.get("shapes"))
-
-    if min_x == float("inf") or max_x <= min_x or max_y <= min_y:
-        w = float(lottie.get("w", 512) or 512)
-        h = float(lottie.get("h", 512) or 512)
-        return 0.0, 0.0, w, h
-    return min_x, min_y, max_x, max_y
+    return best_tgs, best_stat
 
 
-def wrap_lottie_with_effect(raw_json_or_dict, effect_id: str = "none"):
-    if isinstance(raw_json_or_dict, dict):
-        lottie = json.loads(json.dumps(raw_json_or_dict))
+def wrap_lottie_with_effect(lottie_input, effect_id: str = "none"):
+    if isinstance(lottie_input, dict):
+        lottie = json.loads(json.dumps(lottie_input))
+    elif isinstance(lottie_input, (bytes, bytearray)):
+        raw_json_bytes = bytes(lottie_input)
+        if raw_json_bytes[:2] == b"\x1f\x8b":
+            raw_json_bytes = gzip.decompress(raw_json_bytes)
+        lottie = json.loads(raw_json_bytes.decode("utf-8"))
+    elif isinstance(lottie_input, str):
+        lottie = json.loads(lottie_input)
     else:
-        raw_bytes = raw_json_or_dict
-        if raw_bytes[:2] == b"\x1f\x8b":
-            raw_bytes = gzip.decompress(raw_bytes)
-        lottie = json.loads(raw_bytes.decode("utf-8"))
+        raise TypeError(f"Unsupported Lottie input type: {type(lottie_input)}")
 
     orig_w = float(lottie.get("w", 512) or 512)
     orig_h = float(lottie.get("h", 512) or 512)
@@ -988,21 +922,37 @@ def wrap_lottie_with_effect(raw_json_or_dict, effect_id: str = "none"):
             if ind > max_ind:
                 max_ind = ind
 
-    bx0, by0, bx1, by1 = _collect_lottie_bounds(lottie)
-    bw = max(1.0, bx1 - bx0)
-    bh = max(1.0, by1 - by0)
-    if bw > orig_w * 1.4 or bh > orig_h * 1.4 or bx0 < -orig_w * 0.3 or by0 < -orig_h * 0.3:
-        bx0, by0, bw, bh = 0.0, 0.0, orig_w, orig_h
-
-    cx = bx0 + bw * 0.5
-    cy = by0 + bh * 0.5
-    target_box = 480.0 if (effect_id and effect_id != "none") else 504.0
-    scale_fit = target_box / max(bw, bh)
+    target_box = 484.0 if (effect_id and effect_id != "none") else 504.0
+    scale_fit = target_box / max(orig_w, orig_h)
     s_pct = round(scale_fit * 100.0, 3)
 
     ctrl_ind = max_ind + 10
-    ks = _kf_from_effect(effect_id, total_frames, scale_factor=scale_fit)
-    ks["a"] = {"a": 0, "k": [round(cx, 2), round(cy, 2), 0]}
+    ks = {
+        "o": {"a": 0, "k": 100},
+        "r": {"a": 0, "k": 0},
+        "p": {"a": 0, "k": [256, 256, 0]},
+        "a": {"a": 0, "k": [orig_w * 0.5, orig_h * 0.5, 0]},
+        "s": {"a": 0, "k": [s_pct, s_pct, 100]},
+    }
+    if effect_id and effect_id != "none" and build_keyframes is not None:
+        res = build_keyframes(effect_id, total_frames)
+        if isinstance(res, tuple) and len(res) == 4:
+            pos_kf, scale_kf, rot_kf, op_kf = res
+            for kf in scale_kf:
+                if isinstance(kf.get("s"), list) and len(kf["s"]) >= 2:
+                    kf["s"] = [
+                        round(kf["s"][0] * scale_fit, 2),
+                        round(kf["s"][1] * scale_fit, 2),
+                    ]
+            ks = {
+                "o": {"a": 1, "k": op_kf},
+                "r": {"a": 1, "k": rot_kf},
+                "p": {"a": 1, "k": pos_kf},
+                "a": {"a": 0, "k": [orig_w * 0.5, orig_h * 0.5, 0]},
+                "s": {"a": 1, "k": scale_kf},
+            }
+        elif isinstance(res, dict):
+            ks = res
 
     for lyr in layers:
         if isinstance(lyr, dict) and "parent" not in lyr:
@@ -1035,7 +985,7 @@ def wrap_lottie_with_effect(raw_json_or_dict, effect_id: str = "none"):
         "assets": lottie.get("assets", []),
         "layers": layers + [ctrl_layer],
     }
-    return _pack_tgs(out_lottie), f"lottie {int(orig_w)}x{int(orig_h)}->512"
+    return _pack_tgs(out_lottie), f"lottie {int(orig_w)}x{int(orig_h)}->512x512"
 
 
 def generate_tgs(src_tuple, effect_id: str = "none"):
