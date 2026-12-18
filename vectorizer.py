@@ -4,8 +4,6 @@ import re
 import gzip
 import json
 import math
-import zlib
-import struct
 import subprocess
 import tempfile
 from collections import deque
@@ -645,22 +643,44 @@ def _pack_tgs(lottie_dict: dict) -> bytes:
     return gzip.compress(raw, compresslevel=9)
 
 
-def _apply_effect_wrapper(inner_layers: list, total_frames: int, effect_id: str, scale_factor: float = 1.0):
-    if effect_id and effect_id != "none" and build_keyframes is not None:
-        try:
-            ks = build_keyframes(effect_id, total_frames, base_scale=scale_factor * 100.0)
-        except TypeError:
-            ks = build_keyframes(effect_id, total_frames)
-    else:
-        s_val = round(scale_factor * 100.0, 2)
-        ks = {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 0, "k": 0},
-            "p": {"a": 0, "k": [256, 256, 0]},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 0, "k": [s_val, s_val, 100]},
-        }
+def _build_effect_ks(effect_id: str, total_frames: int, scale_factor: float = 1.0, anchor=None):
+    ax, ay = anchor if anchor is not None else (256.0, 256.0)
+    s_base = scale_factor * 100.0
 
+    if effect_id and effect_id != "none" and build_keyframes is not None:
+        res = build_keyframes(effect_id, total_frames)
+        if isinstance(res, tuple) and len(res) == 4:
+            pos_kf, scale_kf, rot_kf, op_kf = res
+            if abs(scale_factor - 1.0) > 1e-4:
+                scaled_s_kf = []
+                for kf in scale_kf:
+                    kf_copy = dict(kf)
+                    if "s" in kf_copy and isinstance(kf_copy["s"], list):
+                        kf_copy["s"] = [round(v * scale_factor, 2) for v in kf_copy["s"]]
+                    scaled_s_kf.append(kf_copy)
+                scale_kf = scaled_s_kf
+            return {
+                "o": {"a": 1, "k": op_kf},
+                "r": {"a": 1, "k": rot_kf},
+                "p": {"a": 1, "k": pos_kf},
+                "a": {"a": 0, "k": [round(ax, 2), round(ay, 2), 0]},
+                "s": {"a": 1, "k": scale_kf},
+            }
+        if isinstance(res, dict):
+            return res
+
+    s_val = round(s_base, 2)
+    return {
+        "o": {"a": 0, "k": 100},
+        "r": {"a": 0, "k": 0},
+        "p": {"a": 0, "k": [256, 256, 0]},
+        "a": {"a": 0, "k": [round(ax, 2), round(ay, 2), 0]},
+        "s": {"a": 0, "k": [s_val, s_val, 100]},
+    }
+
+
+def _apply_effect_wrapper(inner_layers: list, total_frames: int, effect_id: str, scale_factor: float = 1.0):
+    ks = _build_effect_ks(effect_id, total_frames, scale_factor=scale_factor, anchor=(256.0, 256.0))
     ctrl_layer = {
         "ddd": 0,
         "ind": 999,
@@ -679,7 +699,7 @@ def _apply_effect_wrapper(inner_layers: list, total_frames: int, effect_id: str,
     return inner_layers + [ctrl_layer]
 
 
-def build_static_image_tgs(im: Image.Image, effect_id: str = "none") -> bytes:
+def build_static_image_tgs(im: Image.Image, effect_id: str = "none"):
     total_frames = 60 if (effect_id and effect_id != "none") else 12
     target_box = 476.0 if (effect_id and effect_id != "none") else 496.0
     presets = [
@@ -689,8 +709,12 @@ def build_static_image_tgs(im: Image.Image, effect_id: str = "none") -> bytes:
         (125, 0.55, 0, 7),
     ]
     best_tgs = None
+    best_stats = ""
     for g_size, eps, r_dig, max_c in presets:
-        pal = extract_clean_palette([im.resize((min(220, im.width), min(220, im.height)), Image.Resampling.BILINEAR)], max_colors=max_c)
+        pal = extract_clean_palette(
+            [im.resize((min(220, im.width), min(220, im.height)), Image.Resampling.BILINEAR)],
+            max_colors=max_c,
+        )
         shapes, _ = vectorize_pil_image(
             im,
             palette=pal,
@@ -735,12 +759,13 @@ def build_static_image_tgs(im: Image.Image, effect_id: str = "none") -> bytes:
         }
         tgs_bytes = _pack_tgs(lottie)
         best_tgs = tgs_bytes
+        best_stats = f"static grid={g_size} colors={len(pal)}"
         if len(tgs_bytes) <= 62 * 1024:
-            return tgs_bytes
-    return best_tgs
+            return tgs_bytes, best_stats
+    return best_tgs, best_stats
 
 
-def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "none") -> bytes:
+def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "none"):
     cleaned_src = [remove_solid_bg_if_opaque(f.convert("RGBA")) for f in frames]
     union_bbox = None
     for f in cleaned_src:
@@ -775,6 +800,7 @@ def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "non
     ]
 
     best_tgs = None
+    best_stats = ""
     n_src = len(cropped_src)
 
     for max_f, g_size, eps, r_dig, max_c in presets:
@@ -837,10 +863,11 @@ def build_animated_gif_tgs(frames: list, total_ticks: int, effect_id: str = "non
         }
         tgs_bytes = _pack_tgs(lottie)
         best_tgs = tgs_bytes
+        best_stats = f"anim frames={n_f} grid={g_size} colors={len(pal)}"
         if len(tgs_bytes) <= 62 * 1024:
-            return tgs_bytes
+            return tgs_bytes, best_stats
 
-    return best_tgs
+    return best_tgs, best_stats
 
 
 def _collect_lottie_bounds(lottie: dict):
@@ -901,10 +928,14 @@ def _collect_lottie_bounds(lottie: dict):
     return min_x, min_y, max_x, max_y
 
 
-def wrap_lottie_with_effect(raw_json_bytes: bytes, effect_id: str = "none") -> bytes:
-    if raw_json_bytes[:2] == b"\x1f\x8b":
-        raw_json_bytes = gzip.decompress(raw_json_bytes)
-    lottie = json.loads(raw_json_bytes.decode("utf-8"))
+def wrap_lottie_with_effect(lottie_input, effect_id: str = "none"):
+    if isinstance(lottie_input, dict):
+        lottie = json.loads(json.dumps(lottie_input))
+    else:
+        raw_json_bytes = lottie_input
+        if raw_json_bytes[:2] == b"\x1f\x8b":
+            raw_json_bytes = gzip.decompress(raw_json_bytes)
+        lottie = json.loads(raw_json_bytes.decode("utf-8"))
 
     orig_w = float(lottie.get("w", 512) or 512)
     orig_h = float(lottie.get("h", 512) or 512)
@@ -924,22 +955,14 @@ def wrap_lottie_with_effect(raw_json_bytes: bytes, effect_id: str = "none") -> b
 
     target_box = 484.0 if (effect_id and effect_id != "none") else 504.0
     scale_fit = target_box / max(orig_w, orig_h)
-    s_pct = round(scale_fit * 100.0, 3)
 
     ctrl_ind = max_ind + 10
-    if effect_id and effect_id != "none" and build_keyframes is not None:
-        try:
-            ks = build_keyframes(effect_id, total_frames, base_scale=s_pct)
-        except TypeError:
-            ks = build_keyframes(effect_id, total_frames)
-    else:
-        ks = {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 0, "k": 0},
-            "p": {"a": 0, "k": [256, 256, 0]},
-            "a": {"a": 0, "k": [orig_w * 0.5, orig_h * 0.5, 0]},
-            "s": {"a": 0, "k": [s_pct, s_pct, 100]},
-        }
+    ks = _build_effect_ks(
+        effect_id,
+        total_frames,
+        scale_factor=scale_fit,
+        anchor=(orig_w * 0.5, orig_h * 0.5),
+    )
 
     for lyr in layers:
         if isinstance(lyr, dict) and "parent" not in lyr:
@@ -972,10 +995,10 @@ def wrap_lottie_with_effect(raw_json_bytes: bytes, effect_id: str = "none") -> b
         "assets": lottie.get("assets", []),
         "layers": layers + [ctrl_layer],
     }
-    return _pack_tgs(out_lottie)
+    return _pack_tgs(out_lottie), f"lottie {int(orig_w)}x{int(orig_h)}->512x512"
 
 
-def generate_tgs(src_tuple, effect_id: str = "none") -> bytes:
+def generate_tgs(src_tuple, effect_id: str = "none"):
     src_type = src_tuple[0]
     if src_type == "lottie":
         return wrap_lottie_with_effect(src_tuple[1], effect_id)

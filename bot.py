@@ -7,6 +7,7 @@ import zipfile
 import io
 import re
 import gzip
+import traceback
 import threading
 import urllib.request
 import urllib.parse
@@ -275,7 +276,11 @@ def run_single_render(chat_id, uid, effect_id, status_msg_id=None):
     with RENDER_SEMAPHORE:
         try:
             t0 = time.time()
-            tgs_bytes, stats = generate_tgs(src, effect_id)
+            res_gen = generate_tgs(src, effect_id)
+            if isinstance(res_gen, tuple) and len(res_gen) == 2:
+                tgs_bytes, stats = res_gen
+            else:
+                tgs_bytes, stats = _to_bytes(res_gen), ""
             kb = len(tgs_bytes) / 1024.0
             dt = time.time() - t0
             print(f"Rendered uid={uid} eff={effect_id} size={kb:.1f}KB in {dt:.2f}s ({stats})")
@@ -311,7 +316,7 @@ def run_single_render(chat_id, uid, effect_id, status_msg_id=None):
                 reply_markup=build_effect_keyboard(uid, is_animated_src=is_anim),
             )
         except Exception as e:
-            print(f"Render error: {e}")
+            traceback.print_exc()
             if status_msg_id:
                 edit_message(chat_id, status_msg_id, f"❌ Ошибка генерации: {e}")
             else:
@@ -357,7 +362,8 @@ def process_zip_pack(chat_id, uid, sticker_type, status_msg_id):
                     else:
                         raw_json = raw_bytes.decode("utf-8")
                     lottie_obj = json.loads(raw_json)
-                    tgs_bytes, _ = generate_tgs(("lottie", lottie_obj), "none")
+                    res_gen = generate_tgs(("lottie", lottie_obj), "none")
+                    tgs_bytes = res_gen[0] if isinstance(res_gen, tuple) else _to_bytes(res_gen)
                 except Exception as e:
                     print(f"Skip {fname}: {e}")
                     continue
@@ -564,10 +570,10 @@ def handle_media_message(msg):
         else:
             send_message(chat_id, text, reply_markup=kb)
     except Exception as e:
-        print(f"File read error: {e}")
+        traceback.print_exc()
         err_text = f"❌ Ошибка при чтении файла: {e}"
         if status_id:
-            edit_message(chat_id, status_id, err_text)
+            edit_message(chat_id, status_msg_id if False else status_id, err_text)
         else:
             send_message(chat_id, err_text)
 
@@ -688,6 +694,7 @@ def handle_update(upd):
             elif "text" in msg:
                 handle_text_message(msg)
     except Exception as e:
+        traceback.print_exc()
         print(f"Update handler error: {e}")
 
 
