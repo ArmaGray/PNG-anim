@@ -6,8 +6,8 @@ import math
 import zipfile
 import io
 import re
+import gzip
 import threading
-import traceback
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -16,21 +16,28 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 
-from effects import STANDARD_EFFECTS, EMOTION_EFFECTS, ALL_EFFECTS
 from vectorizer import (
     rasterize_svg_if_needed,
     extract_animation_frames,
     generate_tgs,
 )
+from effects import STANDARD_EFFECTS, EMOTION_EFFECTS, ALL_EFFECTS
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 FILE_BASE = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 
 USER_IMAGES = {}
-USER_ZIP_STATE = {}
-LAST_ACTIVITY = time.time()
+USER_MENU_STATE = {}
+USER_ZIP_QUEUES = {}
+USER_INPUT_STATE = {}
 RENDER_SEMAPHORE = threading.Semaphore(1)
+LAST_ACTIVITY_TS = time.time()
+
+
+def touch_activity():
+    global LAST_ACTIVITY_TS
+    LAST_ACTIVITY_TS = time.time()
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -45,7 +52,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, format, *args):
-        pass
+        return
 
 
 def start_health_server():
@@ -62,66 +69,78 @@ def _keep_alive_loop():
         return
     while True:
         time.sleep(240)
-        if time.time() - LAST_ACTIVITY < 900:
+        if time.time() - LAST_ACTIVITY_TS < 900:
             try:
                 urllib.request.urlopen(ext_url, timeout=10).read()
             except Exception:
                 pass
 
 
-def tg_request(method, data=None, files=None, timeout=60):
+def _to_bytes(val):
+    if isinstance(val, bytes):
+        return val
+    if isinstance(val, bytearray):
+        return bytes(val)
+    if isinstance(val, str):
+        return val.encode("utf-8")
+    if isinstance(val, (tuple, list)):
+        for item in val:
+            if isinstance(item, (bytes, bytearray)):
+                return bytes(item)
+    raise TypeError(f"Unsupported payload type for multipart: {type(val)}")
+
+
+def tg_request(method, params=None, files=None, timeout=60):
     url = f"{API_BASE}/{method}"
-    if files:
+    if not files:
+        data = urllib.parse.urlencode(params or {}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+    else:
         boundary = f"----WebKitFormBoundary{int(time.time() * 1000)}"
         body = bytearray()
-        if data:
-            for k, v in data.items():
-                if v is None:
-                    continue
-                body.extend(f"--{boundary}\r\n".encode("utf-8"))
-                body.extend(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
-                body.extend(str(v).encode("utf-8"))
-                body.extend(b"\r\n")
+        for k, v in (params or {}).items():
+            body.extend(f"--{boundary}\r\n".encode("utf-8"))
+            body.extend(f'Content-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
         for field_name, file_info in files.items():
-            filename, content, mime = file_info
-            if isinstance(content, str):
-                content = content.encode("utf-8")
-            elif isinstance(content, bytearray):
-                content = bytes(content)
-            elif not isinstance(content, bytes):
-                content = bytes(content)
+            filename = "sticker.tgs"
+            mime = "application/x-tgsticker"
+            raw_data = b""
+            if isinstance(file_info, (tuple, list)):
+                if len(file_info) == 3:
+                    filename, raw_data, mime = str(file_info[0]), file_info[1], str(file_info[2])
+                elif len(file_info) == 2:
+                    a, b = file_info[0], file_info[1]
+                    if isinstance(a, (bytes, bytearray)):
+                        raw_data, mime = a, str(b)
+                    elif isinstance(b, (bytes, bytearray)):
+                        filename, raw_data = str(a), b
+                elif len(file_info) == 1:
+                    raw_data = file_info[0]
+            else:
+                raw_data = file_info
+
+            raw_bytes = _to_bytes(raw_data)
             body.extend(f"--{boundary}\r\n".encode("utf-8"))
             body.extend(
                 f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
             )
             body.extend(f"Content-Type: {mime}\r\n\r\n".encode("utf-8"))
-            body.extend(content)
+            body.extend(raw_bytes)
             body.extend(b"\r\n")
         body.extend(f"--{boundary}--\r\n".encode("utf-8"))
-        req = urllib.request.Request(
-            url,
-            data=bytes(body),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-    else:
-        payload = json.dumps(data or {}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
+        req = urllib.request.Request(url, data=bytes(body), method="POST")
+        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw)
+            return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        print(f"HTTP {e.code} on {method}: {err_body}")
+        err_text = e.read().decode("utf-8", errors="replace")
+        print(f"HTTP {e.code} on {method}: {err_text}")
         try:
-            return json.loads(err_body)
+            return json.loads(err_text)
         except Exception:
-            return {"ok": False, "error_code": e.code, "description": err_body}
+            return {"ok": False, "description": err_text}
     except Exception as e:
         print(f"Request error on {method}: {e}")
         return {"ok": False, "description": str(e)}
@@ -130,492 +149,546 @@ def tg_request(method, data=None, files=None, timeout=60):
 def download_tg_file(file_id):
     info = tg_request("getFile", {"file_id": file_id})
     if not info.get("ok"):
-        raise RuntimeError(info.get("description", "Не удалось получить файл от Telegram"))
+        desc = info.get("description", "getFile failed")
+        if "file is too big" in desc.lower():
+            raise RuntimeError("Файл превышает лимит Telegram Bot API (20 МБ). Разбейте архив на части до 20 МБ.")
+        raise RuntimeError(desc)
     file_path = info["result"]["file_path"]
-    url = f"{FILE_BASE}/{file_path}"
-    with urllib.request.urlopen(url, timeout=60) as resp:
+    dl_url = f"{FILE_BASE}/{file_path}"
+    with urllib.request.urlopen(dl_url, timeout=60) as resp:
         return resp.read(), file_path
 
 
 def send_message(chat_id, text, reply_markup=None, parse_mode="HTML"):
-    payload = {"chat_id": chat_id, "text": text}
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
+    params = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode}
     if reply_markup:
-        payload["reply_markup"] = reply_markup
-    return tg_request("sendMessage", payload)
+        params["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+    return tg_request("sendMessage", params)
 
 
-def edit_message_text(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
-    payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
+def edit_message(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
+    params = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": parse_mode,
+    }
     if reply_markup:
-        payload["reply_markup"] = reply_markup
-    return tg_request("editMessageText", payload)
+        params["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+    return tg_request("editMessageText", params)
 
 
-def edit_message_reply_markup(chat_id, message_id, reply_markup=None):
-    payload = {"chat_id": chat_id, "message_id": message_id}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    return tg_request("editMessageReplyMarkup", payload)
+def build_effect_keyboard(uid, is_animated_src=False):
+    st = USER_MENU_STATE.get(uid, {"expanded": False, "tab": "std", "page": 0})
+    expanded = st.get("expanded", False)
+    tab = st.get("tab", "std")
+    page = st.get("page", 0)
 
+    base_label = "🎞 Исходная анимация (вектор .TGS)" if is_animated_src else "⚪️ Без анимации (вектор .TGS)"
+    rows = [[{"text": base_label, "callback_data": "eff:none"}]]
 
-def answer_callback_query(callback_id, text=None, show_alert=False):
-    payload = {"callback_query_id": callback_id}
-    if text:
-        payload["text"] = text
-    if show_alert:
-        payload["show_alert"] = True
-    return tg_request("answerCallbackQuery", payload)
-
-
-def build_effect_keyboard(src_type, expanded=False, category="std", page=0):
-    rows = []
-    if src_type in ("lottie", "gif_frames"):
-        rows.append([{"text": "🎞 Исходная анимация (вектор .TGS)", "callback_data": "eff:none"}])
-    else:
-        rows.append([{"text": "⚪️ Без анимации (вектор .TGS)", "callback_data": "eff:none"}])
-
-    total_cnt = len(STANDARD_EFFECTS) + len(EMOTION_EFFECTS)
     if not expanded:
-        rows.append([{"text": f"🎬 Выбрать анимацию ({total_cnt} эффектов) ▾", "callback_data": "menu:expand:std:0"}])
+        rows.append([{"text": "🎬 Выбрать анимацию (70 эффектов) ▾", "callback_data": "menu:expand"}])
         return {"inline_keyboard": rows}
 
-    std_label = f"• 🔵 Обычные ({len(STANDARD_EFFECTS)}) •" if category == "std" else f"🔵 Обычные ({len(STANDARD_EFFECTS)})"
-    emo_label = f"• 🩷 Эмоции ({len(EMOTION_EFFECTS)}) •" if category == "emo" else f"🩷 Эмоции ({len(EMOTION_EFFECTS)})"
     rows.append([
-        {"text": std_label, "callback_data": "menu:expand:std:0"},
-        {"text": emo_label, "callback_data": "menu:expand:emo:0"},
+        {
+            "text": ("• 🔵 Обычные (50) •" if tab == "std" else "🔵 Обычные (50)"),
+            "callback_data": "menu:tab:std",
+        },
+        {
+            "text": ("• 🩷 Эмоции (20) •" if tab == "emo" else "🩷 Эмоции (20)"),
+            "callback_data": "menu:tab:emo",
+        },
     ])
 
-    items = STANDARD_EFFECTS if category == "std" else EMOTION_EFFECTS
+    items = STANDARD_EFFECTS if tab == "std" else EMOTION_EFFECTS
     per_page = 10
     total_pages = max(1, math.ceil(len(items) / per_page))
     page = max(0, min(page, total_pages - 1))
-    chunk = items[page * per_page : (page + 1) * per_page]
+    st["page"] = page
+    USER_MENU_STATE[uid] = st
 
+    chunk = items[page * per_page : (page + 1) * per_page]
     for i in range(0, len(chunk), 2):
         row = [{"text": chunk[i][1], "callback_data": f"eff:{chunk[i][0]}"}]
         if i + 1 < len(chunk):
             row.append({"text": chunk[i + 1][1], "callback_data": f"eff:{chunk[i + 1][0]}"})
         rows.append(row)
 
+    nav_row = []
     if total_pages > 1:
         prev_p = (page - 1) % total_pages
         next_p = (page + 1) % total_pages
-        rows.append([
-            {"text": "⬅️", "callback_data": f"menu:expand:{category}:{prev_p}"},
-            {"text": f"{page + 1}/{total_pages}", "callback_data": "noop"},
-            {"text": "➡️", "callback_data": f"menu:expand:{category}:{next_p}"},
-        ])
+        nav_row.append({"text": "⬅️", "callback_data": f"menu:page:{prev_p}"})
+        nav_row.append({"text": f"{page + 1}/{total_pages}", "callback_data": "menu:noop"})
+        nav_row.append({"text": "➡️", "callback_data": f"menu:page:{next_p}"})
+    if nav_row:
+        rows.append(nav_row)
 
     rows.append([{"text": "🔼 Свернуть анимации", "callback_data": "menu:collapse"}])
     return {"inline_keyboard": rows}
 
 
-def build_zip_keyboard(state):
-    count = len(state.get("items", []))
-    title = state.get("title", "Sticker Pack")
-    emoji = state.get("emoji", "✨")
+def build_zip_keyboard(uid):
+    q = USER_ZIP_QUEUES.get(uid)
+    if not q:
+        return None
+    title = q.get("title", "MyPack")
+    emoji = q.get("emoji", "✨")
     return {
         "inline_keyboard": [
-            [{"text": f"😀 Собрать набор эмодзи (512×512, {count} шт.)", "callback_data": "zip:build:custom_emoji"}],
-            [{"text": f"🎨 Собрать набор стикеров (512×512, {count} шт.)", "callback_data": "zip:build:regular"}],
+            [{"text": "😀 Собрать набор эмодзи (512×512, до 200 шт.)", "callback_data": "zip:build:custom_emoji"}],
+            [{"text": "🎨 Собрать набор стикеров (512×512, до 50 шт.)", "callback_data": "zip:build:regular"}],
+            [{"text": "➕ Добавить ещё архив в очередь", "callback_data": "zip:add_more"}],
             [
                 {"text": f"✏️ Название: {title[:18]}", "callback_data": "zip:set_title"},
                 {"text": f"😀 Эмодзи: {emoji}", "callback_data": "zip:set_emoji"},
             ],
-            [{"text": "➕ Добавить ещё архив в очередь", "callback_data": "zip:add_more"}],
-            [{"text": "❌ Отменить очередь", "callback_data": "zip:cancel"}],
+            [{"text": "🗑 Очистить очередь", "callback_data": "zip:clear"}],
         ]
     }
 
 
 def natural_sort_key(s):
-    return [int(text) if text.isdigit() else text.lower() for text in re.split(r"(\d+)", s)]
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
 
 
-def extract_zip_items(raw_bytes):
-    items = []
-    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-        names = sorted(zf.namelist(), key=natural_sort_key)
-        for name in names:
-            if name.endswith("/") or "__MACOSX" in name or os.path.basename(name).startswith("."):
-                continue
-            low = name.lower()
-            if low.endswith(".json") or low.endswith(".tgs"):
-                data = zf.read(name)
-                items.append((os.path.basename(name), data))
-    return items
+def sanitize_pack_title(raw_title):
+    clean = re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9 _\-()\[\]]+", "", raw_title).strip()
+    return (clean or "StickerPack")[:60]
 
 
-def run_single_render(chat_id, uid, effect_id):
-    entry = USER_IMAGES.get(uid)
-    if not entry:
+def run_single_render(chat_id, uid, effect_id, status_msg_id=None):
+    src = USER_IMAGES.get(uid)
+    if not src:
         send_message(chat_id, "⚠️ Сначала отправьте картинку, стикер, GIF или JSON.")
         return
 
-    src_type = entry[0]
-    eff_label = "Исходная анимация" if (effect_id == "none" and src_type in ("lottie", "gif_frames")) else ALL_EFFECTS.get(effect_id, ("", effect_id))[1]
-    status_msg = send_message(chat_id, f"⏳ Конвертирую в векторный <b>.TGS</b> ({eff_label})...")
-    status_mid = status_msg.get("result", {}).get("message_id")
+    eff_label = ALL_EFFECTS.get(effect_id, ("std", effect_id))[1]
+    if status_msg_id:
+        edit_message(chat_id, status_msg_id, f"⏳ Собираю <b>.TGS</b> ({eff_label})...")
+    else:
+        r = send_message(chat_id, f"⏳ Собираю <b>.TGS</b> ({eff_label})...")
+        status_msg_id = r.get("result", {}).get("message_id")
 
     with RENDER_SEMAPHORE:
         try:
             t0 = time.time()
-            tgs_bytes = generate_tgs(entry, effect_id=effect_id)
+            tgs_bytes, stats = generate_tgs(src, effect_id)
+            kb = len(tgs_bytes) / 1024.0
             dt = time.time() - t0
-            size_kb = len(tgs_bytes) / 1024.0
+            print(f"Rendered uid={uid} eff={effect_id} size={kb:.1f}KB in {dt:.2f}s ({stats})")
 
-            if size_kb > 64.0:
-                if status_mid:
-                    edit_message_text(chat_id, status_mid, f"⚠️ Размер файла получился <b>{size_kb:.1f} КБ</b> (лимит Telegram — 64 КБ). Попробуйте более простой эффект.")
+            if len(tgs_bytes) > 64 * 1024:
+                msg = f"⚠️ Размер файла получился <b>{kb:.1f} КБ</b> (лимит Telegram — 64 КБ). Попробуйте другой эффект."
+                if status_msg_id:
+                    edit_message(chat_id, status_msg_id, msg)
+                else:
+                    send_message(chat_id, msg)
                 return
-
-            if status_mid:
-                tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_mid})
 
             res = tg_request(
                 "sendSticker",
-                data={"chat_id": chat_id},
+                params={"chat_id": chat_id},
                 files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
-                timeout=90,
             )
-            if res.get("ok"):
-                send_message(chat_id, f"✅ Готово! Размер: <b>{size_kb:.1f} КБ</b> ({dt:.1f} сек)\nЭффект: <b>{eff_label}</b>")
-            else:
-                send_message(chat_id, f"❌ Telegram не принял стикер: {res.get('description', 'неизвестная ошибка')}")
+            if not res.get("ok"):
+                err = res.get("description", "Ошибка отправки стикера")
+                if status_msg_id:
+                    edit_message(chat_id, status_msg_id, f"❌ Ошибка Telegram: {err}")
+                else:
+                    send_message(chat_id, f"❌ Ошибка Telegram: {err}")
+                return
+
+            if status_msg_id:
+                tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
+
+            is_anim = src[0] in ("lottie", "gif_frames")
+            send_message(
+                chat_id,
+                f"✅ Готово! Вес: <b>{kb:.1f} КБ</b> ({dt:.1f} сек).\nМожете выбрать другой эффект:",
+                reply_markup=build_effect_keyboard(uid, is_animated_src=is_anim),
+            )
         except Exception as e:
-            traceback.print_exc()
-            err_txt = f"❌ Ошибка генерации: {e}"
-            if status_mid:
-                edit_message_text(chat_id, status_mid, err_txt)
+            print(f"Render error: {e}")
+            if status_msg_id:
+                edit_message(chat_id, status_msg_id, f"❌ Ошибка генерации: {e}")
             else:
-                send_message(chat_id, err_txt)
+                send_message(chat_id, f"❌ Ошибка генерации: {e}")
 
 
-def process_zip_pack(chat_id, uid, sticker_type):
-    state = USER_ZIP_STATE.get(uid)
-    if not state or not state.get("items"):
-        send_message(chat_id, "⚠️ Очередь архивов пуста. Отправьте .zip файл.")
+def process_zip_pack(chat_id, uid, sticker_type, status_msg_id):
+    q = USER_ZIP_QUEUES.get(uid)
+    if not q or not q.get("items"):
+        edit_message(chat_id, status_msg_id, "⚠️ Очередь архива пуста.")
         return
 
-    items = list(state["items"])
-    base_title = state.get("title", "Sticker Pack")
-    emoji = state.get("emoji", "✨")
-    limit = 200 if sticker_type == "custom_emoji" else 50
-    type_name = "эмодзи" if sticker_type == "custom_emoji" else "стикеров"
-
+    items = q["items"]
+    base_title = q.get("title", "MyPack")
+    emoji = q.get("emoji", "✨")
     me = tg_request("getMe")
     bot_username = me.get("result", {}).get("username", "bot")
 
-    status_msg = send_message(chat_id, f"⏳ Начинаю сборку наборов {type_name} из <b>{len(items)}</b> файлов...")
-    status_mid = status_msg.get("result", {}).get("message_id")
+    limit = 200 if sticker_type == "custom_emoji" else 50
+    total_items = len(items)
+    num_packs = (total_items + limit - 1) // limit
+    created_links = []
 
     with RENDER_SEMAPHORE:
-        try:
-            total_items = len(items)
-            num_packs = (total_items + limit - 1) // limit
-            created_links = []
-            skipped = 0
+        for p_idx in range(num_packs):
+            chunk = items[p_idx * limit : (p_idx + 1) * limit]
+            pack_title = f"{base_title} ({p_idx + 1}/{num_packs})" if num_packs > 1 else base_title
+            pack_name = f"p_{uid}_{int(time.time())}_{p_idx + 1}_by_{bot_username}"
 
-            for p_idx in range(num_packs):
-                chunk = items[p_idx * limit : (p_idx + 1) * limit]
-                pack_title = f"{base_title} ({p_idx + 1}/{num_packs})" if num_packs > 1 else base_title
-                pack_title = pack_title[:64]
-                pack_name = f"p_{uid}_{int(time.time())}_{p_idx}_by_{bot_username}"
+            edit_message(
+                chat_id,
+                status_msg_id,
+                f"⏳ Собираю набор <b>{p_idx + 1}/{num_packs}</b> ({len(chunk)} шт.)...",
+            )
 
-                pack_created = False
-                for idx_in_pack, (fname, raw_data) in enumerate(chunk):
-                    if idx_in_pack % 5 == 0 and status_mid:
-                        edit_message_text(
-                            chat_id,
-                            status_mid,
-                            f"⏳ Набор <b>{p_idx + 1}/{num_packs}</b>: обрабатываю <b>{idx_in_pack + 1}/{len(chunk)}</b> ({fname})...",
-                        )
-                    try:
-                        tgs_bytes = generate_tgs(("lottie", raw_data), effect_id="none")
-                        if len(tgs_bytes) > 64 * 1024:
-                            skipped += 1
-                            continue
-                    except Exception as e:
-                        print(f"Skip {fname}: {e}")
-                        skipped += 1
-                        continue
+            pack_created = False
+            added_cnt = 0
 
-                    if not pack_created:
-                        res = tg_request(
-                            "createNewStickerSet",
-                            data={
-                                "user_id": uid,
-                                "name": pack_name,
-                                "title": pack_title,
-                                "sticker_format": "animated",
-                                "sticker_type": sticker_type,
-                                "stickers": json.dumps([
-                                    {
-                                        "sticker": "attach://sticker_file",
-                                        "format": "animated",
-                                        "emoji_list": [emoji],
-                                    }
-                                ]),
-                            },
-                            files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
-                            timeout=90,
-                        )
-                        if res.get("ok"):
-                            pack_created = True
-                            prefix = "addemoji" if sticker_type == "custom_emoji" else "addstickers"
-                            created_links.append(f"• <a href=\"https://t.me/{prefix}/{pack_name}\">{pack_title}</a>")
-                        else:
-                            print(f"createNewStickerSet error on {fname}: {res}")
-                            skipped += 1
+            for idx_in_chunk, (fname, raw_bytes) in enumerate(chunk):
+                try:
+                    if fname.lower().endswith(".tgs") or raw_bytes[:2] == b"\x1f\x8b":
+                        raw_json = gzip.decompress(raw_bytes).decode("utf-8")
                     else:
-                        res = tg_request(
-                            "addStickerToSet",
-                            data={
-                                "user_id": uid,
-                                "name": pack_name,
-                                "sticker": json.dumps({
-                                    "sticker": "attach://sticker_file",
-                                    "format": "animated",
-                                    "emoji_list": [emoji],
-                                }),
-                            },
-                            files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
-                            timeout=90,
-                        )
-                        if not res.get("ok"):
-                            print(f"addStickerToSet error on {fname}: {res}")
-                            skipped += 1
-                    time.sleep(0.8)
+                        raw_json = raw_bytes.decode("utf-8")
+                    lottie_obj = json.loads(raw_json)
+                    tgs_bytes, _ = generate_tgs(("lottie", lottie_obj), "none")
+                except Exception as e:
+                    print(f"Skip {fname}: {e}")
+                    continue
 
-            USER_ZIP_STATE.pop(uid, None)
-            if created_links:
-                msg_text = "✅ <b>Готово! Наборы созданы:</b>\n\n" + "\n".join(created_links)
-                if skipped:
-                    msg_text += f"\n\n⚠️ Пропущено файлов (ошибка или >64 КБ): {skipped}"
-            else:
-                msg_text = "❌ Не удалось создать ни одного набора. Проверьте, что внутри ZIP лежат корректные файлы Lottie JSON или .TGS до 64 КБ."
+                if len(tgs_bytes) > 64 * 1024:
+                    print(f"Skip {fname}: too big ({len(tgs_bytes)} bytes)")
+                    continue
 
-            if status_mid:
-                edit_message_text(chat_id, status_mid, msg_text)
-            else:
-                send_message(chat_id, msg_text)
-        except Exception as e:
-            traceback.print_exc()
-            send_message(chat_id, f"❌ Ошибка при сборке набора: {e}")
+                sticker_meta = json.dumps({
+                    "sticker": "attach://sticker_file",
+                    "format": "animated",
+                    "emoji_list": [emoji],
+                }, ensure_ascii=False)
+
+                if not pack_created:
+                    res = tg_request(
+                        "createNewStickerSet",
+                        params={
+                            "user_id": uid,
+                            "name": pack_name,
+                            "title": pack_title,
+                            "sticker_type": sticker_type,
+                            "stickers": json.dumps([json.loads(sticker_meta)], ensure_ascii=False),
+                        },
+                        files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
+                    )
+                    if res.get("ok"):
+                        pack_created = True
+                        added_cnt += 1
+                    else:
+                        print(f"createNewStickerSet failed: {res}")
+                        break
+                else:
+                    res = tg_request(
+                        "addStickerToSet",
+                        params={
+                            "user_id": uid,
+                            "name": pack_name,
+                            "sticker": sticker_meta,
+                        },
+                        files={"sticker_file": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")},
+                    )
+                    if res.get("ok"):
+                        added_cnt += 1
+                    else:
+                        print(f"addStickerToSet failed on {fname}: {res}")
+
+                if (idx_in_chunk + 1) % 15 == 0:
+                    edit_message(
+                        chat_id,
+                        status_msg_id,
+                        f"⏳ Набор <b>{p_idx + 1}/{num_packs}</b>: загружено {added_cnt}/{len(chunk)}...",
+                    )
+                time.sleep(0.6)
+
+            if pack_created:
+                prefix = "addemoji" if sticker_type == "custom_emoji" else "addstickers"
+                created_links.append(f"• <a href='https://t.me/{prefix}/{pack_name}'>{pack_title}</a> ({added_cnt} шт.)")
+
+    USER_ZIP_QUEUES.pop(uid, None)
+    if created_links:
+        links_text = "\n".join(created_links)
+        edit_message(
+            chat_id,
+            status_msg_id,
+            f"✅ <b>Готово! Наборы созданы:</b>\n\n{links_text}",
+        )
+    else:
+        edit_message(
+            chat_id,
+            status_msg_id,
+            "❌ Не удалось создать набор. Проверьте, что внутри архива лежат корректные Lottie JSON / .TGS файлы весом до 64 КБ.",
+        )
 
 
-def handle_update(upd):
-    global LAST_ACTIVITY
-    LAST_ACTIVITY = time.time()
-
-    if "callback_query" in upd:
-        cb = upd["callback_query"]
-        cb_id = cb["id"]
-        uid = cb["from"]["id"]
-        msg = cb.get("message", {})
-        chat_id = msg.get("chat", {}).get("id")
-        message_id = msg.get("message_id")
-        data = cb.get("data", "")
-
-        if data == "noop":
-            answer_callback_query(cb_id)
-            return
-
-        if data == "menu:collapse":
-            answer_callback_query(cb_id)
-            entry = USER_IMAGES.get(uid)
-            src_type = entry[0] if entry else "image"
-            edit_message_reply_markup(chat_id, message_id, build_effect_keyboard(src_type, expanded=False))
-            return
-
-        if data.startswith("menu:expand:"):
-            answer_callback_query(cb_id)
-            parts = data.split(":")
-            cat = parts[2] if len(parts) > 2 else "std"
-            page = int(parts[3]) if len(parts) > 3 else 0
-            entry = USER_IMAGES.get(uid)
-            src_type = entry[0] if entry else "image"
-            edit_message_reply_markup(chat_id, message_id, build_effect_keyboard(src_type, expanded=True, category=cat, page=page))
-            return
-
-        if data.startswith("eff:"):
-            effect_id = data.split(":", 1)[1]
-            answer_callback_query(cb_id, "Запускаю генерацию...")
-            threading.Thread(target=run_single_render, args=(chat_id, uid, effect_id), daemon=True).start()
-            return
-
-        if data == "zip:set_title":
-            answer_callback_query(cb_id)
-            if uid in USER_ZIP_STATE:
-                USER_ZIP_STATE[uid]["awaiting"] = "title"
-                send_message(chat_id, "✏️ Отправьте новое <b>название набора</b> (до 64 символов):")
-            return
-
-        if data == "zip:set_emoji":
-            answer_callback_query(cb_id)
-            if uid in USER_ZIP_STATE:
-                USER_ZIP_STATE[uid]["awaiting"] = "emoji"
-                send_message(chat_id, "😀 Отправьте <b>один стандартный эмодзи</b>, который привяжется к стикерам:")
-            return
-
-        if data == "zip:add_more":
-            answer_callback_query(cb_id)
-            if uid in USER_ZIP_STATE:
-                USER_ZIP_STATE[uid]["awaiting"] = "zip"
-                send_message(chat_id, "📦 Отправьте следующий <b>.ZIP архив</b> (до 20 МБ), я добавлю его в конец очереди.")
-            return
-
-        if data == "zip:cancel":
-            answer_callback_query(cb_id, "Очередь очищена")
-            USER_ZIP_STATE.pop(uid, None)
-            edit_message_text(chat_id, message_id, "❌ Сборка архива отменена.")
-            return
-
-        if data.startswith("zip:build:"):
-            sticker_type = data.split(":", 2)[2]
-            answer_callback_query(cb_id, "Запускаю сборку набора...")
-            threading.Thread(target=process_zip_pack, args=(chat_id, uid, sticker_type), daemon=True).start()
-            return
-
-    if "message" not in upd:
+def handle_zip_upload(chat_id, uid, raw_bytes, orig_filename):
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except Exception:
+        send_message(chat_id, "❌ Не удалось открыть ZIP-архив. Убедитесь, что файл не повреждён.")
         return
 
-    msg = upd["message"]
+    found = []
+    for name in sorted(zf.namelist(), key=natural_sort_key):
+        if name.endswith("/") or "__MACOSX" in name or os.path.basename(name).startswith("."):
+            continue
+        low = name.lower()
+        if low.endswith(".json") or low.endswith(".tgs"):
+            found.append((os.path.basename(name), zf.read(name)))
+
+    if not found:
+        send_message(chat_id, "⚠️ Внутри ZIP-архива не найдено ни одного файла <code>.json</code> или <code>.tgs</code>.")
+        return
+
+    q = USER_ZIP_QUEUES.get(uid)
+    if q and q.get("append_mode"):
+        q["items"].extend(found)
+        q["append_mode"] = False
+    else:
+        base_name = sanitize_pack_title(os.path.splitext(orig_filename)[0])
+        q = {
+            "items": found,
+            "title": base_name,
+            "emoji": "✨",
+            "append_mode": False,
+        }
+    USER_ZIP_QUEUES[uid] = q
+
+    total = len(q["items"])
+    send_message(
+        chat_id,
+        f"📦 В очереди файлов: <b>{total} шт.</b>\n"
+        f"Все файлы будут автоматически подогнаны под <b>512×512</b>.\n"
+        f"Выберите действие:",
+        reply_markup=build_zip_keyboard(uid),
+    )
+
+
+def handle_media_message(msg):
     chat_id = msg["chat"]["id"]
     uid = msg["from"]["id"]
-    text = (msg.get("text") or "").strip()
-
-    if text.startswith("/start"):
-        send_message(
-            chat_id,
-            "👋 Привет! Я превращаю картинки, стикеры, GIF, видеостикеры и Lottie JSON в векторные <b>.TGS</b> (512×512 до 64 КБ).\n\n"
-            "• Отправь <b>картинку / стикер / GIF / JSON</b> — выберем эффект из 70 вариантов или сохраним исходную анимацию.\n"
-            "• Отправь <b>.ZIP архив</b> с JSON/TGS — автоматически подгоню все файлы под 512×512 и соберу готовые наборы эмодзи или стикеров!",
-        )
-        return
-
-    if uid in USER_ZIP_STATE and USER_ZIP_STATE[uid].get("awaiting") in ("title", "emoji") and text:
-        mode = USER_ZIP_STATE[uid]["awaiting"]
-        USER_ZIP_STATE[uid]["awaiting"] = None
-        if mode == "title":
-            USER_ZIP_STATE[uid]["title"] = text[:64]
-        else:
-            USER_ZIP_STATE[uid]["emoji"] = text[:4]
-        st = USER_ZIP_STATE[uid]
-        send_message(
-            chat_id,
-            f"✅ Обновлено! В очереди <b>{len(st['items'])}</b> файлов.\nНазвание: <b>{st['title']}</b> | Эмодзи: {st['emoji']}",
-            reply_markup=build_zip_keyboard(st),
-        )
-        return
+    touch_activity()
 
     file_id = None
-    file_name = ""
-    mime_type = ""
-    is_sticker_video = False
-    is_sticker_anim = False
+    orig_name = "file"
+    is_video = False
+    is_lottie_file = False
+    is_zip = False
 
     if "sticker" in msg:
         st = msg["sticker"]
         file_id = st["file_id"]
-        is_sticker_video = bool(st.get("is_video"))
-        is_sticker_anim = bool(st.get("is_animated"))
-        file_name = "sticker.tgs" if is_sticker_anim else ("sticker.webm" if is_sticker_video else "sticker.webp")
+        if st.get("is_animated"):
+            is_lottie_file = True
+            orig_name = "sticker.tgs"
+        elif st.get("is_video"):
+            is_video = True
+            orig_name = "sticker.webm"
+        else:
+            orig_name = "sticker.webp"
     elif "animation" in msg:
         anim = msg["animation"]
         file_id = anim["file_id"]
-        file_name = anim.get("file_name") or "anim.mp4"
-        mime_type = anim.get("mime_type") or "video/mp4"
+        orig_name = anim.get("file_name") or "animation.mp4"
+        is_video = True
     elif "video" in msg:
         vid = msg["video"]
         file_id = vid["file_id"]
-        file_name = vid.get("file_name") or "video.mp4"
-        mime_type = vid.get("mime_type") or "video/mp4"
-    elif "document" in msg:
-        doc = msg["document"]
-        fsize = doc.get("file_size", 0)
-        if fsize > 20 * 1024 * 1024:
-            send_message(chat_id, "⚠️ Файл больше 20 МБ — Telegram Bot API не разрешает скачивать такие файлы. Разбейте архив на части до 20 МБ.")
-            return
-        file_id = doc["file_id"]
-        file_name = doc.get("file_name") or "file"
-        mime_type = doc.get("mime_type") or ""
+        orig_name = vid.get("file_name") or "video.mp4"
+        is_video = True
     elif "photo" in msg:
         ph = msg["photo"][-1]
         file_id = ph["file_id"]
-        file_name = "photo.jpg"
+        orig_name = "photo.jpg"
+    elif "document" in msg:
+        doc = msg["document"]
+        file_id = doc["file_id"]
+        orig_name = doc.get("file_name") or "document"
+        low = orig_name.lower()
+        if low.endswith(".zip"):
+            is_zip = True
+        elif low.endswith(".tgs") or low.endswith(".json"):
+            is_lottie_file = True
+        elif low.endswith((".mp4", ".webm", ".mov", ".gif")):
+            is_video = low.endswith((".mp4", ".webm", ".mov"))
 
     if not file_id:
         return
 
-    wait_msg = send_message(chat_id, "⏳ Загружаю и анализирую файл...")
-    wait_mid = wait_msg.get("result", {}).get("message_id")
+    status = send_message(chat_id, "⏳ Загружаю и анализирую файл...")
+    status_id = status.get("result", {}).get("message_id")
 
     try:
-        raw_bytes, tg_path = download_tg_file(file_id)
-        low_name = (file_name or tg_path).lower()
+        raw_bytes, dl_path = download_tg_file(file_id)
+        if is_zip:
+            if status_id:
+                tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_id})
+            handle_zip_upload(chat_id, uid, raw_bytes, orig_name)
+            return
 
-        if low_name.endswith(".zip") or "zip" in mime_type:
-            new_items = extract_zip_items(raw_bytes)
-            if not new_items:
-                raise RuntimeError("Внутри архива не найдено файлов .json или .tgs")
-            if uid in USER_ZIP_STATE:
-                USER_ZIP_STATE[uid]["items"].extend(new_items)
-                USER_ZIP_STATE[uid]["awaiting"] = None
+        if is_lottie_file or orig_name.lower().endswith((".tgs", ".json")):
+            if orig_name.lower().endswith(".tgs") or raw_bytes[:2] == b"\x1f\x8b":
+                raw_json = gzip.decompress(raw_bytes).decode("utf-8")
             else:
-                base_name = os.path.splitext(os.path.basename(file_name))[0] or "Sticker Pack"
-                USER_ZIP_STATE[uid] = {
-                    "items": new_items,
-                    "title": base_name[:64],
-                    "emoji": "✨",
-                    "awaiting": None,
-                }
-            st = USER_ZIP_STATE[uid]
-            if wait_mid:
-                tg_request("deleteMessage", {"chat_id": chat_id, "message_id": wait_mid})
+                raw_json = raw_bytes.decode("utf-8")
+            lottie_obj = json.loads(raw_json)
+            USER_IMAGES[uid] = ("lottie", lottie_obj)
+            is_anim = True
+        elif is_video or orig_name.lower().endswith((".gif", ".mp4", ".webm", ".mov")) or dl_path.lower().endswith((".gif", ".mp4", ".webm")):
+            is_vid_flag = is_video or orig_name.lower().endswith((".mp4", ".webm", ".mov")) or dl_path.lower().endswith((".mp4", ".webm"))
+            frames, total_frames = extract_animation_frames(raw_bytes, is_video=is_vid_flag)
+            USER_IMAGES[uid] = ("gif_frames", frames, total_frames)
+            is_anim = True
+        else:
+            img_bytes = rasterize_svg_if_needed(raw_bytes)
+            USER_IMAGES[uid] = ("image", img_bytes)
+            is_anim = False
+
+        USER_MENU_STATE[uid] = {"expanded": False, "tab": "std", "page": 0}
+        text = "✅ Файл готов! Выберите режим конвертации в <b>.TGS</b>:"
+        kb = build_effect_keyboard(uid, is_animated_src=is_anim)
+        if status_id:
+            edit_message(chat_id, status_id, text, reply_markup=kb)
+        else:
+            send_message(chat_id, text, reply_markup=kb)
+    except Exception as e:
+        print(f"File read error: {e}")
+        err_text = f"❌ Ошибка при чтении файла: {e}"
+        if status_id:
+            edit_message(chat_id, status_id, err_text)
+        else:
+            send_message(chat_id, err_text)
+
+
+def handle_text_message(msg):
+    chat_id = msg["chat"]["id"]
+    uid = msg["from"]["id"]
+    text = (msg.get("text") or "").strip()
+    touch_activity()
+
+    inp = USER_INPUT_STATE.get(uid)
+    if inp and not text.startswith("/"):
+        USER_INPUT_STATE.pop(uid, None)
+        q = USER_ZIP_QUEUES.get(uid)
+        if q:
+            if inp == "title":
+                q["title"] = sanitize_pack_title(text)
+            elif inp == "emoji":
+                q["emoji"] = text.split()[0][:4] if text else "✨"
             send_message(
                 chat_id,
-                f"📦 Загружено файлов в очередь: <b>{len(st['items'])}</b> шт.\n"
-                f"Все файлы будут приведены к <b>512×512</b>.\n\n"
-                f"Название: <b>{st['title']}</b> | Эмодзи: {st['emoji']}",
-                reply_markup=build_zip_keyboard(st),
+                f"✅ Обновлено! Название: <b>{q['title']}</b>, эмодзи: {q['emoji']}",
+                reply_markup=build_zip_keyboard(uid),
             )
             return
 
-        if is_sticker_anim or low_name.endswith(".tgs") or low_name.endswith(".json") or "json" in mime_type:
-            USER_IMAGES[uid] = ("lottie", raw_bytes)
-            src_type = "lottie"
-        elif is_sticker_video or low_name.endswith((".gif", ".mp4", ".webm", ".mov")) or mime_type.startswith("video/") or mime_type == "image/gif":
-            is_vid = is_sticker_video or low_name.endswith((".mp4", ".webm", ".mov")) or mime_type.startswith("video/")
-            frames, total_frames = extract_animation_frames(raw_bytes, is_video=is_vid)
-            USER_IMAGES[uid] = ("gif_frames", frames, total_frames)
-            src_type = "gif_frames"
-        else:
-            if low_name.endswith(".svg") or "svg" in mime_type:
-                raw_bytes = rasterize_svg_if_needed(raw_bytes)
-            USER_IMAGES[uid] = ("image", raw_bytes)
-            src_type = "image"
-
-        if wait_mid:
-            tg_request("deleteMessage", {"chat_id": chat_id, "message_id": wait_mid})
-
+    if text.startswith("/start") or text.startswith("/help"):
         send_message(
             chat_id,
-            "✅ Файл готов к векторизации! Выберите действие:",
-            reply_markup=build_effect_keyboard(src_type, expanded=False),
+            "👋 Отправьте мне <b>картинку</b> (PNG, JPG, WEBP, SVG), <b>стикер</b>, <b>GIF / MP4</b> или <b>Lottie JSON</b> — "
+            "я превращу его в векторный <b>.TGS</b> стикер (512×512, до 64 КБ).\n\n"
+            "📦 Также можно отправить <b>.ZIP архив</b> с JSON/TGS файлами — я автоматически подгоню их под 512×512 и соберу в готовый набор эмодзи или стикеров!",
         )
+
+
+def handle_callback(cb):
+    cb_id = cb["id"]
+    uid = cb["from"]["id"]
+    msg = cb.get("message") or {}
+    chat_id = msg.get("chat", {}).get("id")
+    message_id = msg.get("message_id")
+    data = cb.get("data") or ""
+    touch_activity()
+
+    tg_request("answerCallbackQuery", {"callback_query_id": cb_id})
+    if not chat_id or not message_id:
+        return
+
+    if data == "menu:noop":
+        return
+
+    if data.startswith("menu:"):
+        src = USER_IMAGES.get(uid)
+        is_anim = bool(src and src[0] in ("lottie", "gif_frames"))
+        st = USER_MENU_STATE.get(uid, {"expanded": False, "tab": "std", "page": 0})
+        if data == "menu:expand":
+            st["expanded"] = True
+        elif data == "menu:collapse":
+            st["expanded"] = False
+        elif data.startswith("menu:tab:"):
+            st["tab"] = data.split(":")[-1]
+            st["page"] = 0
+            st["expanded"] = True
+        elif data.startswith("menu:page:"):
+            st["page"] = int(data.split(":")[-1])
+            st["expanded"] = True
+        USER_MENU_STATE[uid] = st
+        edit_message(
+            chat_id,
+            message_id,
+            "Выберите эффект анимации для <b>.TGS</b>:",
+            reply_markup=build_effect_keyboard(uid, is_animated_src=is_anim),
+        )
+        return
+
+    if data.startswith("eff:"):
+        effect_id = data.split(":", 1)[1]
+        threading.Thread(
+            target=run_single_render,
+            args=(chat_id, uid, effect_id, message_id),
+            daemon=True,
+        ).start()
+        return
+
+    if data.startswith("zip:"):
+        action = data.split(":", 1)[1]
+        if action == "clear":
+            USER_ZIP_QUEUES.pop(uid, None)
+            edit_message(chat_id, message_id, "🗑 Очередь архивов очищена.")
+        elif action == "add_more":
+            q = USER_ZIP_QUEUES.get(uid)
+            if q:
+                q["append_mode"] = True
+            edit_message(chat_id, message_id, "📥 Отправьте следующий <b>.ZIP архив</b> (до 20 МБ), я добавлю его файлы в конец очереди.")
+        elif action == "set_title":
+            USER_INPUT_STATE[uid] = "title"
+            send_message(chat_id, "✏️ Отправьте сообщением новое <b>название набора</b>:")
+        elif action == "set_emoji":
+            USER_INPUT_STATE[uid] = "emoji"
+            send_message(chat_id, "😀 Отправьте один стандартный <b>эмодзи</b>, который привяжется к элементам набора:")
+        elif action.startswith("build:"):
+            stype = action.split(":", 1)[1]
+            threading.Thread(
+                target=process_zip_pack,
+                args=(chat_id, uid, stype, message_id),
+                daemon=True,
+            ).start()
+
+
+def handle_update(upd):
+    try:
+        if "callback_query" in upd:
+            handle_callback(upd["callback_query"])
+        elif "message" in upd:
+            msg = upd["message"]
+            if any(k in msg for k in ("sticker", "animation", "video", "photo", "document")):
+                threading.Thread(target=handle_media_message, args=(msg,), daemon=True).start()
+            elif "text" in msg:
+                handle_text_message(msg)
     except Exception as e:
-        traceback.print_exc()
-        err_txt = f"❌ Ошибка при чтении файла: {e}"
-        if wait_mid:
-            edit_message_text(chat_id, wait_mid, err_txt)
-        else:
-            send_message(chat_id, err_txt)
+        print(f"Update handler error: {e}")
 
 
 def main():
@@ -630,28 +703,27 @@ def main():
     if me.get("ok"):
         print(f"Authorized as @{me['result'].get('username')}")
     else:
-        print(f"Failed to authorize: {me}")
+        print(f"getMe failed: {me}")
 
-    tg_request("deleteWebhook", {"drop_pending_updates": False})
     print("Starting bot polling...")
-
     offset = 0
     while True:
         try:
-            res = tg_request("getUpdates", {"offset": offset, "timeout": 25}, timeout=35)
+            res = tg_request(
+                "getUpdates",
+                params={"offset": offset, "timeout": 25},
+                timeout=35,
+            )
             if not res.get("ok"):
-                if res.get("error_code") == 409:
-                    time.sleep(4)
+                desc = str(res.get("description", ""))
+                if "Conflict" in desc:
+                    time.sleep(5)
                 else:
                     time.sleep(2)
                 continue
             for upd in res.get("result", []):
-                offset = upd["update_id"] + 1
-                try:
-                    handle_update(upd)
-                except Exception as e:
-                    print(f"Update handler error: {e}")
-                    traceback.print_exc()
+                offset = max(offset, upd["update_id"] + 1)
+                handle_update(upd)
         except Exception as e:
             print(f"Polling loop error: {e}")
             time.sleep(3)
